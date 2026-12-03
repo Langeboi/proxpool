@@ -4,8 +4,14 @@ A control plane that turns a Proxmox VE cluster into one fluid pool of CPU, memo
 with isolated tenants, per-tenant networks, shared global networks (such as a WAN), and
 automatic VM placement and rebalancing.
 
-- **Management console** (`/`): the day-to-day tool for network admins. Tenants, VMs, networks, consoles, activity.
-- **Infrastructure admin** (`/infra/...`): add clusters, see nodes, maintenance mode and rebalancing, storage classes, ISO library, placement policy.
+The UI is a light console with a slim icon rail and a collapsible section sidebar:
+
+- **Dashboard** (`/`): CPU, memory and IP usage, storage per policy, VM status and top VMs.
+- **Compute** (`/compute/...`): the day-to-day tool for network admins. Virtual machines (with details,
+  console, migrate, resize), images and ISOs, volumes, networks with subnets/DHCP/DNS/allocation pools, SSH keys.
+  The tenant switcher in the header scopes every page to one tenant or all of them.
+- **Infrastructure** (`/infra/...`): tenants and quotas, nodes and maintenance, storage policies,
+  placement and rebalancing, activity log.
 
 Proxmox stays the hypervisor. Proxpool drives it only through the REST API with an API token,
 so nodes keep running if Proxpool is down.
@@ -33,8 +39,12 @@ npm run dev:api                 # API on :8080 (runs migrations on start)
 npm run dev:web                 # UI on http://localhost:5173
 ```
 
-Sign in, open **Clusters and nodes**, add a cluster with API address `http://localhost:8006`,
-any token id containing `!` and any secret. Then create a storage class, a tenant, a network and a VM.
+For a populated demo, run `npm run seed -w @proxpool/api` once the API is up. It adds the mock cluster,
+two storage policies, a shared Internet_WAN network, three tenants with LANs, an SSH key and 11 VMs.
+
+To do it by hand instead: sign in, open **Infrastructure > Nodes**, add a cluster with API address
+`http://localhost:8006`, any token id containing `!` and any secret. Then create a storage policy,
+a tenant, a network and a VM.
 The mock has no real VMs, so the console only works against real Proxmox.
 
 ## Connecting real Proxmox
@@ -73,7 +83,8 @@ npm test     # scheduler, rebalancer and IPAM unit tests
 This is the MVP scaffold (phases 1 to 3 of the plan). Not built yet:
 - More than one admin account and per-admin tenant scoping (one admin from `.env` for now)
 - HA failover handling (Proxmox HA can be enabled per VM in Proxmox itself)
-- Backups through Proxmox Backup Server, security groups, virtual routers and floating IPs
+- Backups through Proxmox Backup Server, security groups, virtual routers, VPN, load balancers and floating IPs
+  (the UI has no pages for these yet)
 - Moves between separate clusters (Proxmox remote migration is still experimental)
 - The SDN zone's VXLAN peer list is refreshed when a network is created; after adding a node,
   create or re-save a network (or run Sync) so the new node joins the overlay

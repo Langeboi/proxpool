@@ -227,7 +227,7 @@ function VolumesPicker({ classes, value, onClose, onDone }: { classes: any[]; va
 
 function NicsPicker({ nets, value, onClose, onDone, needTenant }: { nets: any[]; value: Nic[]; onClose: () => void; onDone: (v: Nic[]) => void; needTenant: boolean }) {
   const [v, setV] = useState<Nic[]>(value);
-  const free = useMemo(() => nets.filter(n => !v.some(x => x.networkId === n.id)), [nets, v]);
+  const free = useMemo(() => nets.filter(n => !v.some(x => x.networkId === n.id)).sort((a, b) => Number(!a.tenant_id) - Number(!b.tenant_id)), [nets, v]);
   return (
     <Modal title="Network interfaces" onClose={onClose} flush footer={<><button onClick={onClose}>Cancel</button><button className="primary" disabled={!v.length} onClick={() => onDone(v)}>Done</button></>}>
       {needTenant ? <EmptyState icon={<Icon.users size={72} />} text="Choose a tenant first" /> : !v.length ? (
@@ -244,7 +244,7 @@ function NicsPicker({ nets, value, onClose, onDone, needTenant }: { nets: any[];
                 <span style={{ display: 'flex', gap: 18, alignItems: 'center', fontWeight: 400 }}>
                   <div style={{ width: 300 }}><SelectField label="Network" value={nic.networkId} onChange={e => setV(v.map((x, j) => j === i ? { ...x, networkId: e.target.value } : x))}>
                     {[net, ...free].filter(Boolean).map((n: any) => <option key={n.id} value={n.id}>{n.name}{n.tenant_id ? '' : ' (global)'}</option>)}</SelectField></div>
-                  <div style={{ width: 240 }}><SelectField label="IP address" value={nic.ipMode} onChange={e => setV(v.map((x, j) => j === i ? { ...x, ipMode: e.target.value as Nic['ipMode'] } : x))} disabled={!net?.cidr}>
+                  <div style={{ width: 300 }}><SelectField label="IP address" value={nic.ipMode} onChange={e => setV(v.map((x, j) => j === i ? { ...x, ipMode: e.target.value as Nic['ipMode'] } : x))} disabled={!net?.cidr}>
                     <option value="auto">{net?.cidr ? `Next free in ${net.cidr}` : 'Assigned by network'}</option><option value="dhcp">DHCP</option></SelectField></div>
                   <button className="ghost" onClick={() => setV(v.filter((_, j) => j !== i))} aria-label="Remove"><Icon.x size={20} /></button>
                 </span>
