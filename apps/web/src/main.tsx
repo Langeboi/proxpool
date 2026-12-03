@@ -1,5 +1,6 @@
 import { createRoot } from 'react-dom/client';
 import { BrowserRouter, Navigate, Route, Routes } from 'react-router-dom';
+import '@fontsource/orbitron/900.css';
 import './styles.css';
 import { auth } from './lib/api';
 import { ScopeProvider } from './lib/scope';

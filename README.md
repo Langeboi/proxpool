@@ -1,6 +1,6 @@
-# Proxpool
+# ProxMAXX
 
-A control plane that turns a Proxmox VE cluster into one fluid pool of CPU, memory and storage,
+ProxMAXX (repo name: proxpool) is a control plane that turns a Proxmox VE cluster into one fluid pool of CPU, memory and storage,
 with isolated tenants, per-tenant networks, shared global networks (such as a WAN), and
 automatic VM placement and rebalancing.
 

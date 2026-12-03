@@ -40,8 +40,10 @@ svg { flex-shrink: 0; }
 /* ---------- shell ---------- */
 .shell { display: grid; grid-template-rows: var(--header-h) 1fr; height: 100vh; }
 .header { background: var(--surface); border-bottom: 1px solid var(--line); display: flex; align-items: center; padding: 0 20px 0 18px; gap: 18px; }
-.logo { display: flex; align-items: center; gap: 10px; font-weight: 700; font-size: 26px; letter-spacing: -0.04em; color: #1c3550; }
-.logo-mark { width: 30px; height: 30px; }
+.logo { display: flex; align-items: center; gap: 10px; color: #1c3550; }
+.logo-word { font-family: 'Orbitron', var(--font, sans-serif); font-weight: 900; font-size: 24px; letter-spacing: 0.02em; line-height: 1; }
+.logo-word b { font-weight: 900; color: #8cbf26; }
+.logo-mark { width: 32px; height: 32px; }
 .header .grow { flex: 1; }
 .icon-btn { background: none; border: 0; padding: 6px; border-radius: 50%; color: var(--text); cursor: pointer; display: inline-grid; place-items: center; position: relative; }
 .icon-btn:hover { background: var(--bg); }
