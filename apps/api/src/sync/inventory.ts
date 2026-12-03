@@ -42,6 +42,23 @@ export async function syncCluster(clusterId: string) {
     );
   }
 
+  // Guests we did not create are never changed. Their running load is counted per node so placement
+  // leaves room for them.
+  const { rows: ours } = await query<{ vmid: number }>(`SELECT vmid FROM vms WHERE cluster_id = $1 AND vmid IS NOT NULL AND state <> 'deleted'`, [clusterId]);
+  const managed = new Set(ours.map(r => r.vmid));
+  const foreign = new Map<string, { vcpu: number; mem: number; n: number }>();
+  for (const v of vms) {
+    if (managed.has(v.vmid) || v.template) continue;
+    const f = foreign.get(v.node) ?? { vcpu: 0, mem: 0, n: 0 };
+    f.n++;
+    if (v.status === 'running') { f.vcpu += v.maxcpu ?? 0; f.mem += Math.round((v.maxmem ?? 0) / MiB); }
+    foreign.set(v.node, f);
+  }
+  for (const n of nodes) {
+    const f = foreign.get(n.node) ?? { vcpu: 0, mem: 0, n: 0 };
+    await query('UPDATE nodes SET foreign_vcpu = $3, foreign_mem_mib = $4, foreign_guests = $5 WHERE cluster_id = $1 AND name = $2', [clusterId, n.node, f.vcpu, f.mem, f.n]);
+  }
+
   // VM placement and power state for VMs we manage.
   for (const v of vms.filter((v: any) => v.type === 'qemu')) {
     await query(

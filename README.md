@@ -28,11 +28,17 @@ The rebalancer (`rebalance.ts`) drains nodes in maintenance and relieves nodes o
 with live migrations, a few at a time. Policy mode `approve` shows the plan in the Infrastructure admin;
 `auto` applies it once a minute.
 
+## Install with Docker (real Proxmox)
+
+`./install.sh` starts ProxMAXX and Postgres with Docker Compose on port 8080. See
+[docs/docker-single-node.md](docs/docker-single-node.md) for the full guide: API token, adding a single
+node, and what happens to VMs and networks that already exist on it.
+
 ## Quick start (no hardware needed)
 
 ```bash
 cp .env.example .env            # set ADMIN_PASSWORD and APP_SECRET
-docker compose up -d db         # Postgres 17
+docker compose -f docker-compose.dev.yml up -d   # Postgres 17 for development
 npm install
 npm run mock-pve -w @proxpool/api   # fake Proxmox API on :8006 (3 nodes, Ceph, a cloud template)
 npm run dev:api                 # API on :8080 (runs migrations on start)

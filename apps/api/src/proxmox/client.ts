@@ -71,7 +71,18 @@ export class ProxmoxClient {
   resources = (type?: 'node' | 'vm' | 'storage' | 'sdn') => this.get<any[]>('/cluster/resources', { type });
   nodeStatus = (node: string) => this.get<any>(`/nodes/${node}/status`);
   clusterStatus = () => this.get<any[]>('/cluster/status');
-  nextVmid = async () => Number(await this.get<string>('/cluster/nextid'));
+  /** Lowest free VM id at or above `min`, so our VMs stay in their own range, away from existing guests. */
+  nextVmid = async (min = 100) => {
+    const used = new Set((await this.resources('vm')).map((v: any) => Number(v.vmid)));
+    let id = Math.max(100, min);
+    while (used.has(id)) id++;
+    // Proxmox confirms the id is free (it also knows ids reserved by running tasks).
+    for (;; id++) {
+      if (used.has(id)) continue;
+      const ok = await this.get('/cluster/nextid', { vmid: id }).then(() => true, () => false);
+      if (ok) return id;
+    }
+  };
 
   /** Asks Proxmox for a one-time VNC ticket. The ticket is also the VNC password noVNC must send. */
   vncTicket = (node: string, vmid: number) =>

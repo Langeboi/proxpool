@@ -3,23 +3,39 @@
  * panel without hardware: `npm run mock-pve -w @proxpool/api`, then add a cluster
  * with API URL http://localhost:8006, any token id containing "!" and any secret.
  * Not a real hypervisor: VMs are records, and the console is not available.
+ * MOCK_SINGLE=1 imitates one standalone node (no cluster, local storage only); MOCK_PORT sets the port.
  */
 import { createServer } from 'node:http';
 
 const GiB = 1024 ** 3;
-const nodes = [
+const single = process.env.MOCK_SINGLE === '1';
+const port = Number(process.env.MOCK_PORT ?? 8006);
+const nodes: { node: string; maxcpu: number; maxmem: number; ip?: string }[] = single ? [
+  { node: 'pve', maxcpu: 12, maxmem: 64 * GiB },
+] : [
   { node: 'pve-a', maxcpu: 4, maxmem: 32 * GiB, ip: '10.0.0.11' },
   { node: 'pve-b', maxcpu: 16, maxmem: 128 * GiB, ip: '10.0.0.12' },
   { node: 'pve-c', maxcpu: 32, maxmem: 256 * GiB, ip: '10.0.0.13' },
 ];
-const storages = [
+const storages = single ? [
+  { storage: 'local-lvm', plugintype: 'lvmthin', shared: 0, content: 'images,rootdir', maxdisk: 800 * GiB },
+  { storage: 'local', plugintype: 'dir', shared: 0, content: 'iso,vztmpl,backup', maxdisk: 100 * GiB },
+] : [
   { storage: 'ceph-ssd', plugintype: 'rbd', shared: 1, content: 'images', maxdisk: 8000 * GiB },
   { storage: 'cephfs', plugintype: 'cephfs', shared: 1, content: 'iso,vztmpl,backup', maxdisk: 2000 * GiB },
   { storage: 'local-zfs', plugintype: 'zfspool', shared: 0, content: 'images', maxdisk: 900 * GiB },
 ];
 const vms = new Map<number, { vmid: number; node: string; name: string; status: string; maxcpu: number; maxmem: number; template?: number }>();
-vms.set(9000, { vmid: 9000, node: 'pve-c', name: 'ubuntu-24.04-cloud', status: 'stopped', maxcpu: 1, maxmem: GiB, template: 1 });
+vms.set(9000, { vmid: 9000, node: single ? 'pve' : 'pve-c', name: 'ubuntu-24.04-cloud', status: 'stopped', maxcpu: 1, maxmem: GiB, template: 1 });
 const zones: any[] = [], vnets: any[] = [];
+if (single) {
+  // A homelab node that already has guests and a hand-made SDN vnet, to show they are left alone.
+  vms.set(100, { vmid: 100, node: 'pve', name: 'home-assistant', status: 'running', maxcpu: 2, maxmem: 4 * GiB });
+  vms.set(101, { vmid: 101, node: 'pve', name: 'pihole', status: 'running', maxcpu: 1, maxmem: GiB });
+  vms.set(102, { vmid: 102, node: 'pve', name: 'old-test', status: 'stopped', maxcpu: 4, maxmem: 8 * GiB });
+  zones.push({ zone: 'home', type: 'vxlan', peers: '192.168.1.10' });
+  vnets.push({ vnet: 'p7ps', zone: 'home', tag: 10000 });
+}
 let upidSeq = 0;
 const upid = (node: string) => `UPID:${node}:${(++upidSeq).toString(16).padStart(8, '0')}:mock:`;
 
@@ -35,8 +51,13 @@ createServer((req, res) => {
     const m = (re: RegExp) => p.match(re);
     let x: RegExpMatchArray | null;
     if (p === '/version') return send({ version: '9.1.0-mock', release: '9.1' });
-    if (p === '/cluster/status') return send(nodes.map(n => ({ type: 'node', name: n.node, ip: n.ip, online: 1 })));
-    if (p === '/cluster/nextid') { let id = 100; while (vms.has(id)) id++; return send(String(id)); }
+    // A standalone node answers with only itself; the mock leaves out its ip to test the fallback.
+    if (p === '/cluster/status') return send(nodes.map(n => ({ type: 'node', name: n.node, ip: n.ip, online: 1, local: single ? 1 : undefined })));
+    if (p === '/cluster/nextid') {
+      const want = url.searchParams.get('vmid');
+      if (want) return vms.has(Number(want)) ? send(null, 400) : send(want);
+      let id = 100; while (vms.has(id)) id++; return send(String(id));
+    }
     if (p === '/cluster/resources') {
       const t = url.searchParams.get('type');
       const out: any[] = [];
@@ -90,4 +111,4 @@ createServer((req, res) => {
     if (p === '/pools') return send(null);
     send(null, 501);
   });
-}).listen(8006, () => console.log('mock Proxmox API on http://localhost:8006'));
+}).listen(port, () => console.log(`mock Proxmox API on http://localhost:${port}${single ? ' (single standalone node)' : ''}`));

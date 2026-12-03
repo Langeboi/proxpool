@@ -1,11 +1,33 @@
+# Production-style install: `docker compose up -d --build`, then open http://<host>:8080
+# Secrets come from .env (copy .env.docker.example to .env first).
 services:
   db:
     image: postgres:17
+    restart: unless-stopped
     environment:
-      POSTGRES_USER: proxpool
-      POSTGRES_PASSWORD: proxpool
-      POSTGRES_DB: proxpool
-    ports: ["5432:5432"]
+      POSTGRES_USER: proxmaxx
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+      POSTGRES_DB: proxmaxx
     volumes: [dbdata:/var/lib/postgresql/data]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U proxmaxx"]
+      interval: 5s
+      retries: 10
+
+  app:
+    build: .
+    image: proxmaxx:latest
+    restart: unless-stopped
+    depends_on:
+      db: { condition: service_healthy }
+    environment:
+      DATABASE_URL: postgres://proxmaxx:${POSTGRES_PASSWORD}@db:5432/proxmaxx
+      ADMIN_USER: ${ADMIN_USER:-admin}
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD:?set ADMIN_PASSWORD in .env}
+      APP_SECRET: ${APP_SECRET:?set APP_SECRET in .env}
+      SYNC_INTERVAL_SECONDS: ${SYNC_INTERVAL_SECONDS:-15}
+      VMID_START: ${VMID_START:-10000}
+    ports: ["${HTTP_PORT:-8080}:8080"]
+
 volumes:
   dbdata:

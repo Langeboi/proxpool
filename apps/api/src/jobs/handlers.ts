@@ -1,3 +1,4 @@
+import { config as appConfig } from '../config.js';
 import { query } from '../db.js';
 import { clientFor } from '../proxmox/registry.js';
 import { Handler, JobKind, permanent } from './queue.js';
@@ -40,7 +41,7 @@ const createVm: Handler = async (job, log) => {
   };
   await query(`UPDATE vms SET state = 'provisioning' WHERE id = $1`, [vm.id]);
   const storage = await pickStorage(vm);
-  const vmid = vm.vmid ?? (await pve.nextVmid());
+  const vmid = vm.vmid ?? (await pve.nextVmid(appConfig.vmidStart));
   await query('UPDATE vms SET vmid = $2 WHERE id = $1', [vm.id, vmid]);
   await log(`placing ${vm.name} as ${vmid} on ${vm.node}, disk on ${storage}`);
 
@@ -153,8 +154,17 @@ const ZONE = 'ppool';
 async function ensureZone(clusterId: string, log: (l: string) => Promise<void>) {
   const pve = await clientFor(clusterId);
   const { rows } = await query<{ ip: string }>('SELECT ip FROM nodes WHERE cluster_id = $1 AND ip IS NOT NULL ORDER BY name', [clusterId]);
-  const peers = rows.map(r => r.ip).join(',');
+  let peers = rows.map(r => r.ip).join(',');
+  if (!peers) {
+    // A standalone node may not report its IP in /cluster/status: fall back to the API address.
+    const { rows: [c] } = await query<{ api_url: string }>('SELECT api_url FROM clusters WHERE id = $1', [clusterId]);
+    peers = new URL(c.api_url).hostname;
+  }
   const zones = await pve.get<any[]>('/cluster/sdn/zones');
+  const { rows: [c] } = await query<{ vxlan_zone: string | null }>('SELECT vxlan_zone FROM clusters WHERE id = $1', [clusterId]);
+  if (zones.some(z => z.zone === ZONE) && c.vxlan_zone !== ZONE) {
+    throw permanent(`an SDN zone named "${ZONE}" already exists and was not made by ProxMAXX; rename it in Proxmox (Datacenter > SDN > Zones) and retry`);
+  }
   if (zones.some(z => z.zone === ZONE)) {
     await pve.put(`/cluster/sdn/zones/${ZONE}`, { peers });
   } else {
@@ -164,11 +174,27 @@ async function ensureZone(clusterId: string, log: (l: string) => Promise<void>) 
   await query('UPDATE clusters SET vxlan_zone = $2 WHERE id = $1', [clusterId, ZONE]);
 }
 
+/**
+ * Applying SDN (PUT /cluster/sdn) applies every pending SDN edit in the cluster, not only ours.
+ * If someone has unapplied SDN changes of their own in Proxmox, stop instead of applying them for them.
+ */
+async function refuseForeignPendingSdn(pve: Awaited<ReturnType<typeof clientFor>>, ours?: string) {
+  const [zones, vnets] = await Promise.all([
+    pve.get<any[]>('/cluster/sdn/zones', { pending: 1 }), pve.get<any[]>('/cluster/sdn/vnets', { pending: 1 }),
+  ]);
+  const pending = [...zones.filter(z => z.state && z.zone !== ZONE).map(z => `zone ${z.zone}`),
+    ...vnets.filter(v => v.state && v.vnet !== ours).map(v => `vnet ${v.vnet}`)];
+  if (pending.length) {
+    throw new Error(`Proxmox has unapplied SDN changes that ProxMAXX did not make (${pending.join(', ')}). Apply or revert them in Datacenter > SDN, then retry`);
+  }
+}
+
 const createNetwork: Handler = async (job, log) => {
   const { rows: [net] } = await query('SELECT * FROM networks WHERE id = $1', [job.payload.networkId]);
   if (!net) throw permanent('network not found');
   if (net.kind === 'bridge') return log(`uses existing bridge ${net.bridge}, nothing to create`);
   const pve = await clientFor(net.cluster_id);
+  await refuseForeignPendingSdn(pve);
   if (net.kind === 'vxlan') await ensureZone(net.cluster_id, log);
   // VLAN networks use an operator-made SDN VLAN zone named in the payload.
   const zone = net.kind === 'vxlan' ? ZONE : job.payload.zone;
@@ -182,6 +208,7 @@ const deleteNetwork: Handler = async (job, log) => {
   const { clusterId, vnet } = job.payload;
   if (!vnet) return;
   const pve = await clientFor(clusterId);
+  await refuseForeignPendingSdn(pve, vnet);
   await pve.del(`/cluster/sdn/vnets/${vnet}`);
   await pve.put('/cluster/sdn');
   await log(`removed vnet ${vnet}`);

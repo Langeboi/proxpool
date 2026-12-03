@@ -1,5 +1,8 @@
 import Fastify from 'fastify';
 import websocket from '@fastify/websocket';
+import fastifyStatic from '@fastify/static';
+import { existsSync } from 'node:fs';
+import path from 'node:path';
 import { ZodError } from 'zod';
 import { config } from './config.js';
 import { migrate } from './db.js';
@@ -43,6 +46,16 @@ await app.register(async api => {
 }, { prefix: '/api' });
 
 app.get('/healthz', async () => ({ ok: true }));
+
+// In the Docker image the API also serves the built web UI (WEB_DIR), with SPA fallback.
+const webDir = process.env.WEB_DIR && path.resolve(process.env.WEB_DIR);
+if (webDir && existsSync(path.join(webDir, 'index.html'))) {
+  await app.register(fastifyStatic, { root: webDir, wildcard: false });
+  app.setNotFoundHandler((req, reply) => {
+    if (req.method !== 'GET' || req.url.startsWith('/api')) return reply.code(404).send({ error: 'not found' });
+    return reply.sendFile('index.html');
+  });
+}
 
 await migrate();
 startWorker(handlers);

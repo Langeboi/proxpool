@@ -1,11 +1,12 @@
 import { query } from '../db.js';
 import { NodeState, PlacementPolicy } from './placement.js';
 
-/** Loads the pool as the scheduler sees it: capacity from Proxmox, allocations from our own VM records. */
+/** Loads the pool as the scheduler sees it: capacity from Proxmox, allocations from our own VM records
+ * plus the running guests on each node that we did not create. */
 export async function loadPool(clusterId: string): Promise<NodeState[]> {
   const { rows } = await query(
     `SELECT n.id, n.name, n.online, n.maintenance, n.cpu_threads, n.mem_total_mib, n.cpu_load,
-            COALESCE(SUM(v.vcpu), 0)::int AS vcpu_alloc, COALESCE(SUM(v.mem_mib), 0)::bigint AS mem_alloc,
+            (n.foreign_vcpu + COALESCE(SUM(v.vcpu), 0))::int AS vcpu_alloc, (n.foreign_mem_mib + COALESCE(SUM(v.mem_mib), 0))::bigint AS mem_alloc,
             (SELECT COALESCE(jsonb_object_agg(g.k, g.c), '{}') FROM
                (SELECT anti_affinity AS k, count(*)::int AS c FROM vms
                  WHERE node_id = n.id AND anti_affinity IS NOT NULL AND state <> 'deleted' GROUP BY 1) g) AS groups,

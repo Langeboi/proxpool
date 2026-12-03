@@ -1,4 +1,5 @@
 import { FastifyInstance } from 'fastify';
+import { clientFor } from '../proxmox/registry.js';
 import { z } from 'zod';
 import { query, tx } from '../db.js';
 import { enqueue } from '../jobs/queue.js';
@@ -105,12 +106,17 @@ export async function manageRoutes(app: FastifyInstance) {
     }).parse(req.body);
     if (b.kind === 'bridge' && !b.bridge) throw httpError(400, 'bridge networks need a bridge name, e.g. vmbr1');
     if (b.kind === 'vlan' && (!b.zone || !b.tag)) throw httpError(400, 'VLAN networks need an SDN VLAN zone and a tag');
+    // Existing vnets in Proxmox (made by hand or another tool) keep their names and VXLAN ids.
+    const taken = b.kind === 'bridge' ? [] : await (await clientFor(b.clusterId)).get<any[]>('/cluster/sdn/vnets').catch(() => []);
+    const takenTags = new Set(taken.map(v => Number(v.tag)).filter(Boolean));
+    const takenNames = new Set(taken.map(v => v.vnet));
     const net = await tx(async c => {
       await c.query('SELECT pg_advisory_xact_lock(42)');
       let tag = b.tag ?? null;
       if (b.kind === 'vxlan') {
         const { rows: [m] } = await c.query(`SELECT COALESCE(MAX(tag), 9999) + 1 AS next FROM networks WHERE cluster_id = $1 AND kind = 'vxlan'`, [b.clusterId]);
         tag = m.next;
+        while (takenTags.has(tag!) || takenNames.has(`p${tag!.toString(36)}`)) tag!++;
       }
       // Proxmox vnet ids: max 8 chars, letters and digits.
       const vnet = b.kind === 'bridge' ? null : `p${(tag! + (b.kind === 'vlan' ? 500000 : 0)).toString(36)}`.slice(0, 8);

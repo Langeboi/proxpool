@@ -44,8 +44,8 @@ export async function infraRoutes(app: FastifyInstance) {
 
   app.get('/nodes', async () =>
     (await query(`SELECT n.*, c.name AS cluster,
-       COALESCE((SELECT SUM(vcpu) FROM vms v WHERE v.node_id = n.id AND v.state <> 'deleted'), 0)::int AS vcpu_alloc,
-       COALESCE((SELECT SUM(mem_mib) FROM vms v WHERE v.node_id = n.id AND v.state <> 'deleted'), 0)::bigint AS mem_alloc_mib,
+       (n.foreign_vcpu + COALESCE((SELECT SUM(vcpu) FROM vms v WHERE v.node_id = n.id AND v.state <> 'deleted'), 0))::int AS vcpu_alloc,
+       (n.foreign_mem_mib + COALESCE((SELECT SUM(mem_mib) FROM vms v WHERE v.node_id = n.id AND v.state <> 'deleted'), 0))::bigint AS mem_alloc_mib,
        (SELECT count(*) FROM vms v WHERE v.node_id = n.id AND v.state <> 'deleted')::int AS vm_count
        FROM nodes n JOIN clusters c ON c.id = n.cluster_id ORDER BY c.name, n.name`)).rows);
 

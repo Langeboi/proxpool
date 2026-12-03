@@ -10,5 +10,7 @@ export const config = {
   adminUser: process.env.ADMIN_USER ?? 'admin',
   adminPassword: required('ADMIN_PASSWORD'),
   appSecret: required('APP_SECRET'),
+  /** New VMs get ids from here up, so they never mix with the ids of existing guests. */
+  vmidStart: Number(process.env.VMID_START ?? 10000),
   syncIntervalSeconds: Number(process.env.SYNC_INTERVAL_SECONDS ?? 15),
 };
