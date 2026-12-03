@@ -98,10 +98,10 @@ export function TenantDetail() {
       </PageHead>
       <ErrorBox error={error} />
       <div className="card grid cols-4">
-        <Meter label="vCPU" used={t.vcpu_used} total={t.quota_vcpu ?? t.vcpu_used} />
-        <Meter label="Memory" used={Number(t.mem_used_mib)} total={Number(t.quota_mem_mib ?? t.mem_used_mib)} fmt={fmtMiB} />
-        <Meter label="Disk" used={Number(t.disk_used_gib)} total={Number(t.quota_disk_gib ?? t.disk_used_gib)} fmt={fmtGiB} />
-        <Meter label="VMs" used={t.vm_count} total={t.quota_vms ?? t.vm_count} />
+        <Meter label="vCPU" used={t.vcpu_used} total={t.quota_vcpu ?? 0} />
+        <Meter label="Memory" used={Number(t.mem_used_mib)} total={Number(t.quota_mem_mib ?? 0)} fmt={fmtMiB} />
+        <Meter label="Disk" used={Number(t.disk_used_gib)} total={Number(t.quota_disk_gib ?? 0)} fmt={fmtGiB} />
+        <Meter label="VMs" used={t.vm_count} total={t.quota_vms ?? 0} />
       </div>
       <div className="card table-card">
         <div className="table-head"><h2>Virtual machines</h2></div>

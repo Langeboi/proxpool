@@ -4,7 +4,7 @@ export function Meter({ label, used, total, fmt = String }: { label: string; use
   const pct = total > 0 ? Math.min(100, (used / total) * 100) : 0;
   return (
     <div className="meter">
-      <div className="meter-top"><span>{label}</span><span><b>{fmt(used)}</b> of {fmt(total)}</span></div>
+      <div className="meter-top"><span>{label}</span><span><b>{fmt(used)}</b>{total > 0 ? ` of ${fmt(total)}` : ' (no limit)'}</span></div>
       <div className={`bar ${pct > 90 ? 'bad' : pct > 75 ? 'warn' : ''}`}><span style={{ width: `${pct}%` }} /></div>
     </div>
   );
