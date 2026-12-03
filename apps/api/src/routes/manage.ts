@@ -86,7 +86,9 @@ export async function manageRoutes(app: FastifyInstance) {
     const t = req.query.tenantId;
     return (await query(`SELECT n.*, t.name AS tenant_name,
         (SELECT count(*) FROM ip_allocations a WHERE a.network_id = n.id)::int AS ips_used,
-        ARRAY(SELECT tenant_id FROM network_shares s WHERE s.network_id = n.id) AS shared_with
+        ARRAY(SELECT tenant_id FROM network_shares s WHERE s.network_id = n.id) AS shared_with,
+        ARRAY(SELECT host(x) FROM unnest(n.dns) x) AS dns, host(n.pool_start) AS pool_start, host(n.pool_end) AS pool_end,
+        host(n.gateway) AS gateway, n.cidr::text AS cidr
       FROM networks n LEFT JOIN tenants t ON t.id = n.tenant_id
       WHERE $1::uuid IS NULL OR n.tenant_id = $1 OR n.id IN (SELECT network_id FROM network_shares WHERE tenant_id = $1)
       ORDER BY n.tenant_id NULLS FIRST, n.name`, [t ?? null])).rows;
@@ -98,6 +100,8 @@ export async function manageRoutes(app: FastifyInstance) {
       kind: z.enum(['vxlan', 'vlan', 'bridge']).default('vxlan'),
       bridge: z.string().optional(), tag: z.number().int().optional(), zone: z.string().optional(),
       cidr: z.string().regex(/^\d+\.\d+\.\d+\.\d+\/\d+$/).optional(), gateway: z.string().optional(),
+      dhcp: z.boolean().default(true), dns: z.array(z.string()).default([]),
+      poolStart: z.string().optional(), poolEnd: z.string().optional(),
     }).parse(req.body);
     if (b.kind === 'bridge' && !b.bridge) throw httpError(400, 'bridge networks need a bridge name, e.g. vmbr1');
     if (b.kind === 'vlan' && (!b.zone || !b.tag)) throw httpError(400, 'VLAN networks need an SDN VLAN zone and a tag');
@@ -111,9 +115,10 @@ export async function manageRoutes(app: FastifyInstance) {
       // Proxmox vnet ids: max 8 chars, letters and digits.
       const vnet = b.kind === 'bridge' ? null : `p${(tag! + (b.kind === 'vlan' ? 500000 : 0)).toString(36)}`.slice(0, 8);
       const { rows: [n] } = await c.query(
-        `INSERT INTO networks (cluster_id, tenant_id, name, kind, vnet, bridge, tag, cidr, gateway)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9) RETURNING *`,
-        [b.clusterId, b.tenantId, b.name, b.kind, vnet, b.bridge ?? null, tag, b.cidr ?? null, b.gateway ?? null]);
+        `INSERT INTO networks (cluster_id, tenant_id, name, kind, vnet, bridge, tag, cidr, gateway, dhcp, dns, pool_start, pool_end)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13) RETURNING *`,
+        [b.clusterId, b.tenantId, b.name, b.kind, vnet, b.bridge ?? null, tag, b.cidr ?? null, b.gateway ?? null,
+          !!b.cidr && b.dhcp, b.dns, b.poolStart ?? null, b.poolEnd ?? null]);
       return n;
     });
     await enqueue('network.create', { networkId: net.id, zone: b.zone }, { tenantId: b.tenantId ?? undefined });
@@ -170,6 +175,7 @@ export async function manageRoutes(app: FastifyInstance) {
       z.object({ type: z.literal('blank') }),
     ]),
     cloudInit: z.object({ user: z.string().optional(), password: z.string().optional(), sshKeys: z.string().optional(), nameserver: z.string().optional() }).optional(),
+    sshKeyIds: z.array(z.string().uuid()).default([]),
     nics: z.array(z.object({ networkId: z.string().uuid(), ipMode: z.enum(['auto', 'dhcp', 'none']).default('auto') })).min(1).max(8),
     start: z.boolean().default(true),
   });
@@ -219,17 +225,27 @@ export async function manageRoutes(app: FastifyInstance) {
       // IPAM: give each NIC a static address from its subnet unless DHCP was chosen.
       const nics: { networkId: string; ip?: string }[] = [];
       for (const nic of b.nics) {
-        const { rows: [net] } = await c.query('SELECT id, cidr::text, host(gateway) AS gateway FROM networks WHERE id = $1 FOR UPDATE', [nic.networkId]);
+        const { rows: [net] } = await c.query('SELECT id, cidr::text, host(gateway) AS gateway, host(pool_start) AS pool_start, host(pool_end) AS pool_end FROM networks WHERE id = $1 FOR UPDATE', [nic.networkId]);
         let ip: string | undefined;
         if (nic.ipMode === 'auto' && net.cidr) {
           const { rows: used } = await c.query('SELECT host(address) AS a FROM ip_allocations WHERE network_id = $1', [net.id]);
-          ip = nextFree(net.cidr, used.map(u => u.a), net.gateway) ?? undefined;
+          ip = nextFree(net.cidr, used.map(u => u.a), net.gateway, { start: net.pool_start, end: net.pool_end }) ?? undefined;
           if (!ip) throw httpError(409, 'no free IP addresses in the subnet');
           await c.query('INSERT INTO ip_allocations (network_id, address, vm_id) VALUES ($1,$2,$3)', [net.id, ip, v.id]);
         }
         nics.push({ networkId: net.id, ip });
       }
-      const spec = { source: b.source, cloudInit: b.cloudInit, nics, start: b.start };
+      let cloudInit = b.cloudInit;
+      if (b.sshKeyIds.length) {
+        const { rows: keys } = await c.query('SELECT public_key FROM ssh_keys WHERE id = ANY($1) AND (tenant_id IS NULL OR tenant_id = $2)', [b.sshKeyIds, b.tenantId]);
+        cloudInit = { ...(cloudInit ?? {}), sshKeys: [cloudInit?.sshKeys, ...keys.map(k => k.public_key)].filter(Boolean).join('\n') };
+      }
+      // DNS servers of the first network with any become the VM's nameservers.
+      if (cloudInit && !cloudInit.nameserver) {
+        const { rows: [d] } = await c.query(`SELECT array_to_string(ARRAY(SELECT host(x) FROM unnest(dns) x), ' ') AS dns FROM networks WHERE id = ANY($1) AND cardinality(dns) > 0 LIMIT 1`, [b.nics.map(n => n.networkId)]);
+        if (d?.dns) cloudInit = { ...cloudInit, nameserver: d.dns };
+      }
+      const spec = { source: b.source, cloudInit, nics, start: b.start };
       await c.query('UPDATE vms SET spec = $2 WHERE id = $1', [v.id, spec]);
       return { ...v, spec, node_name: result.node.name };
     });
@@ -286,4 +302,21 @@ export async function manageRoutes(app: FastifyInstance) {
   });
 
   app.post<{ Params: { clusterId: string } }>('/clusters/:clusterId/rebalance', async req => applyPlan(req.params.clusterId));
+
+  // ---------- SSH keys ----------
+  app.get<{ Querystring: { tenantId?: string } }>('/ssh-keys', async req =>
+    (await query(`SELECT k.*, t.name AS tenant_name FROM ssh_keys k LEFT JOIN tenants t ON t.id = k.tenant_id
+       WHERE $1::uuid IS NULL OR k.tenant_id IS NULL OR k.tenant_id = $1 ORDER BY k.name`, [req.query.tenantId ?? null])).rows);
+
+  app.post('/ssh-keys', async (req, reply) => {
+    const b = z.object({ name: z.string().min(1), publicKey: z.string().regex(/^(ssh-|ecdsa-)\S+ \S+/, 'paste an OpenSSH public key'), tenantId: z.string().uuid().nullable().default(null) }).parse(req.body);
+    const { rows: [k] } = await query('INSERT INTO ssh_keys (name, public_key, tenant_id) VALUES ($1,$2,$3) RETURNING *', [b.name, b.publicKey.trim(), b.tenantId]);
+    reply.code(201);
+    return k;
+  });
+
+  app.delete<{ Params: { id: string } }>('/ssh-keys/:id', async req => {
+    await query('DELETE FROM ssh_keys WHERE id = $1', [req.params.id]);
+    return { ok: true };
+  });
 }

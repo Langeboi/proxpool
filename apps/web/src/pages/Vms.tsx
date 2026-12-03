@@ -1,48 +1,57 @@
-import { useState } from 'react';
 import { useNavigate, useSearchParams } from 'react-router-dom';
-import { fmtMiB } from '../lib/api';
+import { api, fmtMiB, fmtGiB } from '../lib/api';
 import { useApi } from '../lib/hooks';
-import { PageHead, Pill } from '../components/ui';
+import { scoped, useScope } from '../lib/scope';
+import { DataTable } from '../components/DataTable';
+import { Icon } from '../components/icons';
+import { Page, Status, useToast } from '../components/ui';
 import { CreateVm } from './CreateVm';
 
 export function Vms() {
   const nav = useNavigate();
   const [params, setParams] = useSearchParams();
-  const { data: tenants } = useApi<any[]>('/tenants');
-  const [tenant, setTenant] = useState('');
-  const [q, setQ] = useState('');
-  const { data, reload } = useApi<any[]>(`/vms${tenant ? `?tenantId=${tenant}` : ''}`, 5000);
-  const open = params.get('new') === '1';
-  const rows = data?.filter(v => !q || v.name.toLowerCase().includes(q.toLowerCase()));
+  const { tenantId } = useScope();
+  const { data, reload } = useApi<any[]>(scoped('/vms', tenantId), 5000);
+  const { toast, toastNode } = useToast();
+  const act = async (vm: any, path: string, body: any = {}, method = 'POST', msg = 'Request sent') => {
+    try { await api(`/vms/${vm.id}${path}`, { method, body }); toast(msg); reload(); } catch (e: any) { toast(e.message); }
+  };
+  const ips = (v: any) => (v.spec?.nics ?? []).map((n: any) => n.ip).filter(Boolean).join(', ') || '—';
   return (
-    <>
-      <PageHead title="Virtual machines" sub="Every VM across all tenants and nodes.">
-        <button className="primary" onClick={() => setParams({ new: '1' })}>Create VM</button>
-      </PageHead>
-      <div className="card table-card">
-        <div className="table-head">
-          <div className="btn-row">
-            <input placeholder="Search by name" value={q} onChange={e => setQ(e.target.value)} />
-            <select value={tenant} onChange={e => setTenant(e.target.value)}><option value="">All tenants</option>{tenants?.map(t => <option key={t.id} value={t.id}>{t.name}</option>)}</select>
-          </div>
-          <span className="muted">{rows?.length ?? 0} VMs</span>
-        </div>
-        <table>
-          <thead><tr><th>Name</th><th>Tenant</th><th>State</th><th>vCPU</th><th>Memory</th><th>Disk</th><th>Node</th><th>ID</th></tr></thead>
-          <tbody>
-            {rows?.map(v => (
-              <tr key={v.id} className="click" onClick={() => nav(`/vms/${v.id}`)}>
-                <td><b>{v.name}</b>{v.pinned && <span className="tag" style={{ marginLeft: 6 }}>pinned</span>}</td>
-                <td>{v.tenant_name}</td><td><Pill state={v.state} /></td>
-                <td>{v.vcpu}</td><td>{fmtMiB(v.mem_mib)}</td><td>{v.disk_gib} GiB</td>
-                <td className="muted">{v.node_name ?? 'unplaced'}</td><td className="mono muted">{v.vmid ?? ''}</td>
-              </tr>
-            ))}
-            {rows && !rows.length && <tr><td colSpan={8} className="empty">No virtual machines.</td></tr>}
-          </tbody>
-        </table>
-      </div>
-      {open && <CreateVm onClose={() => setParams({})} onCreated={vm => { setParams({}); reload(); nav(`/vms/${vm.id}`); }} />}
-    </>
+    <Page title="Virtual machines">
+      <DataTable
+        rows={data}
+        rowKey={v => v.id}
+        icon={<Icon.cube size={22} />}
+        onRowClick={v => nav(`/compute/vms/${v.id}`)}
+        createLabel="Create virtual machine"
+        onCreate={() => setParams({ new: '1' })}
+        filters={[
+          { key: 'state', label: 'Status', options: ['running', 'stopped', 'provisioning', 'migrating', 'error'].map(s => ({ value: s, label: s })), match: (v, s) => v.state === s },
+          { key: 'node', label: 'Node', options: [...new Set((data ?? []).map(v => v.node_name).filter(Boolean))].map(n => ({ value: n, label: n })), match: (v, n) => v.node_name === n },
+        ]}
+        columns={[
+          { key: 'name', label: 'Name', render: v => v.name, value: v => v.name },
+          { key: 'status', label: 'Status', render: v => <Status state={v.state} />, value: v => v.state },
+          { key: 'ip', label: 'IP address', render: ips, value: ips },
+          { key: 'vcpu', label: 'vCPUs', render: v => v.vcpu, value: v => v.vcpu },
+          { key: 'ram', label: 'RAM', render: v => fmtMiB(v.mem_mib), value: v => v.mem_mib },
+          { key: 'storage', label: 'Storage', render: v => fmtGiB(v.disk_gib), value: v => v.disk_gib },
+          { key: 'tenant', label: 'Tenant', render: v => v.tenant_name, value: v => v.tenant_name, hidden: !!tenantId },
+          { key: 'node', label: 'Node', render: v => <span className="muted">{v.node_name ?? '—'}</span>, value: v => v.node_name ?? '' },
+        ]}
+        actions={[
+          { label: 'Start', onClick: v => act(v, '/power', { action: 'start' }, 'POST', `Starting ${v.name}`), hidden: v => v.state !== 'stopped' },
+          { label: 'Shut down', onClick: v => act(v, '/power', { action: 'shutdown' }, 'POST', `Shutting down ${v.name}`), hidden: v => v.state !== 'running' },
+          { label: 'Reboot', onClick: v => act(v, '/power', { action: 'reboot' }, 'POST', `Rebooting ${v.name}`), hidden: v => v.state !== 'running' },
+          { label: 'Open console', onClick: v => nav(`/compute/vms/${v.id}?tab=console`), hidden: v => v.state !== 'running' },
+          { label: 'Move to another node', onClick: v => act(v, '/migrate', {}, 'POST', `Moving ${v.name}`), hidden: v => !v.vmid },
+          { label: 'Delete', danger: true, onClick: v => confirm(`Delete ${v.name} and its disks?`) && act(v, '', {}, 'DELETE', `Deleting ${v.name}`) },
+        ]}
+        emptyText="No virtual machines yet"
+      />
+      {params.get('new') === '1' && <CreateVm onClose={() => setParams({})} onCreated={() => { setParams({}); reload(); toast('Virtual machine is being deployed'); }} />}
+      {toastNode}
+    </Page>
   );
 }

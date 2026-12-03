@@ -2,6 +2,7 @@ import { FormEvent, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { api, auth } from '../lib/api';
 import { ErrorBox, Field } from '../components/ui';
+import { Logo } from '../components/Logo';
 
 export function Login() {
   const nav = useNavigate();
@@ -14,18 +15,16 @@ export function Login() {
       const r = await api<{ token: string }>('/auth/login', { body: { user, password } });
       auth.set(r.token);
       nav('/');
-    } catch (e: any) {
-      setError(e.message);
-    }
+    } catch (e: any) { setError(e.message); }
   };
   return (
     <div className="login">
-      <form className="card form" onSubmit={submit}>
-        <div className="brand" style={{ color: 'var(--text)', padding: 0 }}><span className="brand-mark" style={{ color: '#fff' }}>P</span>Proxpool</div>
-        <Field label="Username"><input value={user} onChange={e => setUser(e.target.value)} autoFocus /></Field>
-        <Field label="Password"><input type="password" value={password} onChange={e => setPassword(e.target.value)} /></Field>
+      <form className="login-card" onSubmit={submit}>
+        <Logo />
+        <Field label="Username" value={user} onChange={e => setUser(e.target.value)} autoFocus />
+        <Field label="Password" type="password" value={password} onChange={e => setPassword(e.target.value)} />
         <ErrorBox error={error} />
-        <button className="primary" type="submit">Sign in</button>
+        <button className="primary" type="submit" style={{ justifyContent: 'center' }}>Sign in</button>
       </form>
     </div>
   );

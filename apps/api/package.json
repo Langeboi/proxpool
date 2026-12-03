@@ -9,6 +9,7 @@
     "start": "node --env-file-if-exists=../../.env dist/index.js",
     "test": "vitest run",
     "mock-pve": "tsx src/dev/mock-pve.ts",
+    "seed": "tsx src/dev/seed.ts",
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
