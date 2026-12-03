@@ -73,17 +73,19 @@ export class ProxmoxClient {
   clusterStatus = () => this.get<any[]>('/cluster/status');
   nextVmid = async () => Number(await this.get<string>('/cluster/nextid'));
 
-  /** Opens the VNC websocket for a VM. The returned socket speaks raw RFB for noVNC. */
-  async openVnc(node: string, vmid: number) {
-    const t = await this.post<{ port: string; ticket: string }>(`/nodes/${node}/qemu/${vmid}/vncproxy`, { websocket: 1, 'generate-password': 0 });
+  /** Asks Proxmox for a one-time VNC ticket. The ticket is also the VNC password noVNC must send. */
+  vncTicket = (node: string, vmid: number) =>
+    this.post<{ port: string; ticket: string }>(`/nodes/${node}/qemu/${vmid}/vncproxy`, { websocket: 1 });
+
+  /** Opens the VNC websocket for a ticket. The socket speaks raw RFB for noVNC. */
+  connectVnc(node: string, vmid: number, t: { port: string; ticket: string }) {
     const url = new URL(`/api2/json/nodes/${node}/qemu/${vmid}/vncwebsocket`, this.c.apiUrl);
     url.protocol = url.protocol.replace('http', 'ws');
     url.searchParams.set('port', t.port);
     url.searchParams.set('vncticket', t.ticket);
-    const ws = new WebSocket(url, ['binary'], {
+    return new WebSocket(url, ['binary'], {
       headers: { Authorization: this.auth },
       rejectUnauthorized: !this.c.tlsInsecure,
     });
-    return { ws, password: t.ticket };
   }
 }

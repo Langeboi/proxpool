@@ -10,6 +10,7 @@ import { consoleRoutes } from './routes/console.js';
 import { infraRoutes } from './routes/infra.js';
 import { manageRoutes } from './routes/manage.js';
 import { startSyncLoop } from './sync/inventory.js';
+import { startAutoRebalance } from './scheduler/service.js';
 
 const app = Fastify({ logger: { level: 'info' } });
 await app.register(websocket);
@@ -46,4 +47,5 @@ app.get('/healthz', async () => ({ ok: true }));
 await migrate();
 startWorker(handlers);
 startSyncLoop(config.syncIntervalSeconds, msg => app.log.warn(msg));
+startAutoRebalance(msg => app.log.info(msg));
 await app.listen({ port: config.port, host: '0.0.0.0' });

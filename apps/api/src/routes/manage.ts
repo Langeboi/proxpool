@@ -5,7 +5,7 @@ import { enqueue } from '../jobs/queue.js';
 import { nextFree } from '../lib/ipam.js';
 import { explain, place } from '../scheduler/placement.js';
 import { classStorages, loadPolicy, loadPool } from '../scheduler/pool.js';
-import { planRebalance } from '../scheduler/rebalance.js';
+import { applyPlan, currentPlan } from '../scheduler/service.js';
 
 const httpError = (statusCode: number, message: string) => Object.assign(new Error(message), { statusCode });
 
@@ -280,29 +280,10 @@ export async function manageRoutes(app: FastifyInstance) {
       WHERE $1::uuid IS NULL OR j.vm_id = $1 ORDER BY j.id DESC LIMIT $2`, [req.query.vmId ?? null, Number(req.query.limit ?? 50)])).rows);
 
   // ---------- rebalancing ----------
-  const currentPlan = async (clusterId: string) => {
-    const policy = await loadPolicy();
-    const { rows } = await query(`SELECT id, name, node_id, vcpu, mem_mib, storage_class, pinned, anti_affinity FROM vms
-       WHERE cluster_id = $1 AND node_id IS NOT NULL AND state IN ('running','stopped')`, [clusterId]);
-    const vms = await Promise.all(rows.map(async r => ({
-      id: r.id, name: r.name, nodeId: r.node_id, vcpu: r.vcpu, memMiB: r.mem_mib,
-      storages: await classStorages(r.storage_class), pinned: r.pinned, antiAffinity: r.anti_affinity ?? undefined,
-    })));
-    const nodes = await loadPool(clusterId);
-    const plan = planRebalance(nodes, vms, policy, { memThreshold: policy.rebalanceMemPct, maxMoves: 4 });
-    return { ...plan, nodes };
-  };
-
   app.get<{ Params: { clusterId: string } }>('/clusters/:clusterId/rebalance', async req => {
     const { moves, stuck } = await currentPlan(req.params.clusterId);
     return { moves, stuck };
   });
 
-  app.post<{ Params: { clusterId: string } }>('/clusters/:clusterId/rebalance', async req => {
-    const { moves, nodes } = await currentPlan(req.params.clusterId);
-    const byName = new Map(nodes.map(n => [n.name, n.id]));
-    const jobs = [];
-    for (const m of moves) jobs.push(await enqueue('vm.migrate', { targetNodeId: byName.get(m.to), reason: m.reason }, { vmId: m.vmId }));
-    return { moves, jobs };
-  });
+  app.post<{ Params: { clusterId: string } }>('/clusters/:clusterId/rebalance', async req => applyPlan(req.params.clusterId));
 }
