@@ -1,0 +1,15 @@
+{
+  "name": "proxpool",
+  "private": true,
+  "version": "0.1.0",
+  "description": "Fluid multi-tenant control plane for Proxmox VE clusters",
+  "workspaces": ["apps/*"],
+  "scripts": {
+    "dev:api": "npm run dev -w @proxpool/api",
+    "dev:web": "npm run dev -w @proxpool/web",
+    "build": "npm run build -w @proxpool/api && npm run build -w @proxpool/web",
+    "test": "npm test -w @proxpool/api",
+    "typecheck": "npm run typecheck -w @proxpool/api && npm run typecheck -w @proxpool/web"
+  },
+  "engines": { "node": ">=22" }
+}
