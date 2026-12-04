@@ -1,4 +1,4 @@
-import { NodeState, PlacementPolicy, defaultPolicy, memCapacityMiB, place, withVm } from './placement.js';
+import { NodeState, PlacementPolicy, defaultPolicy, memCapacityMiB, memTakenMiB, place, withVm } from './placement.js';
 
 export interface VmState {
   id: string;
@@ -62,7 +62,7 @@ export function planRebalance(
   for (const n of [...nodes.values()]) {
     const over = () => {
       const cur = nodes.get(n.id)!;
-      return cur.memAllocatedMiB > memCapacityMiB(cur, p) * opts.memThreshold;
+      return memTakenMiB(cur, p) > memCapacityMiB(cur, p) * opts.memThreshold;
     };
     if (n.maintenance || !over()) continue;
     const candidates = vms.filter(v => v.nodeId === n.id && !v.pinned).sort((a, b) => a.memMiB - b.memMiB);

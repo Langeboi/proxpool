@@ -72,8 +72,8 @@ export class ProxmoxClient {
   nodeStatus = (node: string) => this.get<any>(`/nodes/${node}/status`);
   clusterStatus = () => this.get<any[]>('/cluster/status');
   /** Lowest free VM id at or above `min`, so our VMs stay in their own range, away from existing guests. */
-  nextVmid = async (min = 100) => {
-    const used = new Set((await this.resources('vm')).map((v: any) => Number(v.vmid)));
+  nextVmid = async (min = 100, alsoTaken: number[] = []) => {
+    const used = new Set([...alsoTaken, ...(await this.resources('vm')).map((v: any) => Number(v.vmid))]);
     let id = Math.max(100, min);
     while (used.has(id)) id++;
     // Proxmox confirms the id is free (it also knows ids reserved by running tasks).
@@ -85,12 +85,12 @@ export class ProxmoxClient {
   };
 
   /** Asks Proxmox for a one-time VNC ticket. The ticket is also the VNC password noVNC must send. */
-  vncTicket = (node: string, vmid: number) =>
-    this.post<{ port: string; ticket: string }>(`/nodes/${node}/qemu/${vmid}/vncproxy`, { websocket: 1 });
+  vncTicket = (node: string, vmid: number, kind: 'qemu' | 'lxc' = 'qemu') =>
+    this.post<{ port: string; ticket: string }>(`/nodes/${node}/${kind}/${vmid}/vncproxy`, { websocket: 1 });
 
   /** Opens the VNC websocket for a ticket. The socket speaks raw RFB for noVNC. */
-  connectVnc(node: string, vmid: number, t: { port: string; ticket: string }) {
-    const url = new URL(`/api2/json/nodes/${node}/qemu/${vmid}/vncwebsocket`, this.c.apiUrl);
+  connectVnc(node: string, vmid: number, t: { port: string; ticket: string }, kind: 'qemu' | 'lxc' = 'qemu') {
+    const url = new URL(`/api2/json/nodes/${node}/${kind}/${vmid}/vncwebsocket`, this.c.apiUrl);
     url.protocol = url.protocol.replace('http', 'ws');
     url.searchParams.set('port', t.port);
     url.searchParams.set('vncticket', t.ticket);

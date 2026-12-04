@@ -30,8 +30,9 @@ createRoot(document.getElementById('root')!).render(
         <Route path="/login" element={<Login />} />
         <Route element={<Protected />}>
           <Route index element={<Dashboard />} />
-          <Route path="compute/vms" element={<Vms />} />
+          <Route path="compute/vms" element={<Vms key="qemu" />} />
           <Route path="compute/vms/:id" element={<VmDetail />} />
+          <Route path="compute/containers" element={<Vms kind="lxc" key="lxc" />} />
           <Route path="compute/images" element={<Images />} />
           <Route path="compute/volumes" element={<Volumes />} />
           <Route path="compute/networks" element={<Networks />} />

@@ -61,9 +61,13 @@ export function VmDetail() {
   };
   const busy = ['provisioning', 'migrating', 'pending'].includes(vm.state);
   const node = nodes?.find(n => n.id === vm.node_id);
+  const ct = vm.kind === 'lxc';
+  const list = ct ? '/compute/containers' : '/compute/vms';
+  const disks: any[] = vm.disks?.length ? vm.disks : [{ gib: vm.disk_gib, storageClassId: vm.storage_class }];
+  const src = vm.spec?.source;
 
   return (
-    <Page title={vm.name} crumb={<Link to="/compute/vms" style={{ color: 'inherit' }}>Virtual machines</Link>} actions={<>
+    <Page title={vm.name} crumb={<Link to={list} style={{ color: 'inherit' }}>{ct ? 'Containers' : 'Virtual machines'}</Link>} actions={<>
       <Status state={vm.state} />
       {vm.state === 'stopped' && <button className="primary" onClick={() => act('/power', { action: 'start' }, 'POST', 'Starting')} disabled={busy}>Start</button>}
       {vm.state === 'running' && <button onClick={() => act('/power', { action: 'shutdown' }, 'POST', 'Shutting down')}>Shut down</button>}
@@ -72,10 +76,10 @@ export function VmDetail() {
         {vm.state === 'running' && <button onClick={() => { close(); act('/power', { action: 'reboot' }, 'POST', 'Rebooting'); }}>Reboot</button>}
         {vm.state === 'running' && <button onClick={() => { close(); act('/power', { action: 'stop' }, 'POST', 'Powering off'); }}>Power off</button>}
         <button disabled={busy || !vm.vmid} onClick={() => { close(); setModal('move'); }}>Move to another node</button>
-        <button disabled={busy || !vm.vmid} onClick={() => { close(); setSize({ vcpu: vm.vcpu, memMiB: vm.mem_mib, diskGiB: vm.disk_gib }); setModal('resize'); }}>Resize</button>
+        <button disabled={busy || !vm.vmid} onClick={() => { close(); setSize({ vcpu: vm.vcpu, memMiB: vm.mem_mib, diskGiB: disks[0].gib }); setModal('resize'); }}>Resize</button>
         <button onClick={() => { close(); act('', { pinned: !vm.pinned }, 'PATCH', vm.pinned ? 'Unpinned' : 'Pinned'); }}>{vm.pinned ? 'Unpin from node' : 'Pin to this node'}</button>
         <div className="sep" />
-        <button className="danger" onClick={async () => { close(); if (confirm(`Delete ${vm.name} and its disks? This cannot be undone.`)) { await act('', {}, 'DELETE'); nav('/compute/vms'); } }}>Delete</button>
+        <button className="danger" onClick={async () => { close(); if (confirm(`Delete ${vm.name} and its disks? This cannot be undone.`)) { await act('', {}, 'DELETE'); nav(list); } }}>Delete</button>
       </>}</Menu>
     </>}>
       <div className="detail-tabs">
@@ -86,27 +90,31 @@ export function VmDetail() {
         {tab === 'overview' && <div className="grid2">
           <div className="props"><h3>Configuration</h3><dl>
             <dt>Tenant</dt><dd>{vm.tenant_name}</dd>
-            <dt>vCPU</dt><dd>{vm.vcpu} <span className="muted">({vm.cpu_model})</span></dd>
+            <dt>Type</dt><dd>{ct ? 'Container (LXC)' : 'Virtual machine'}</dd>
+            <dt>vCPU</dt><dd>{vm.vcpu} {!ct && <span className="muted">({vm.cpu_model})</span>}</dd>
             <dt>RAM</dt><dd>{fmtMiB(vm.mem_mib)}</dd>
-            <dt>Boot volume</dt><dd>{fmtGiB(vm.disk_gib)} <span className="muted">on {classes?.find(c => c.id === vm.storage_class)?.name ?? 'default storage'}</span></dd>
-            <dt>Image</dt><dd>{vm.spec?.source?.type === 'iso' ? vm.spec.source.iso.split('/').pop() : vm.spec?.source?.type === 'template' ? `Cloud image ${vm.spec.source.vmid}` : 'Empty disk'}</dd>
+            {disks.map((d, i) => [
+              <dt key={`dk${i}`}>{i === 0 ? (ct ? 'Root disk' : 'Boot disk') : ct ? `Mount point ${i}` : `Disk ${i + 1}`}</dt>,
+              <dd key={`dv${i}`}>{fmtGiB(d.gib)} <span className="muted">on {d.storage ?? classes?.find(c => c.id === d.storageClassId)?.name ?? 'default storage'}{d.mountPath ? ` at ${d.mountPath}` : ''}{d.cache && d.cache !== 'none' ? `, cache ${d.cache}` : ''}</span></dd>,
+            ])}
+            <dt>Image</dt><dd>{src?.type === 'iso' ? src.iso.split('/').pop() : src?.type === 'template' ? `Cloud image ${src.vmid}` : src?.type === 'vztmpl' ? src.volid.split('/').pop() : 'Empty disk'}</dd>
             <dt>Proxmox ID</dt><dd className="mono">{vm.vmid ?? '—'}</dd>
           </dl></div>
           <div style={{ display: 'flex', flexDirection: 'column', gap: 20 }}>
             <div className="props"><h3>Placement</h3><dl>
               <dt>Node</dt><dd>{vm.node_name ?? '—'} {vm.pinned ? <span className="chip">pinned</span> : <span className="muted">(automatic)</span>}</dd>
-              {node && <><dt>Node load</dt><dd>{node.vcpu_alloc} vCPU and {fmtMiB(node.mem_alloc_mib)} committed on {node.cpu_threads} threads</dd></>}
+              {node && <><dt>Node load</dt><dd>{fmtMiB(node.mem_used_mib)} RAM in use of {fmtMiB(node.mem_total_mib)} <span className="muted">· {node.vcpu_alloc} vCPU assigned on {node.cpu_threads} threads</span></dd></>}
               {vm.anti_affinity && <><dt>Anti-affinity</dt><dd>{vm.anti_affinity}</dd></>}
             </dl></div>
             <div className="props"><h3>Network interfaces</h3><dl>
               {(vm.spec?.nics ?? []).map((n: any, i: number) => [
-                <dt key={`k${i}`}>net{i}</dt>,
+                <dt key={`k${i}`}>{ct ? `eth${i}` : `net${i}`}</dt>,
                 <dd key={`v${i}`}>{nets?.find(x => x.id === n.networkId)?.name ?? '…'} <span className="mono muted">{n.ip ?? 'DHCP'}</span></dd>,
               ])}
             </dl></div>
           </div>
         </div>}
-        {tab === 'console' && (vm.state === 'running' ? <Console vmId={vm.id} /> : <div className="props" style={{ padding: 40, textAlign: 'center' }}>Start the virtual machine to open its console.</div>)}
+        {tab === 'console' && (vm.state === 'running' ? <Console vmId={vm.id} /> : <div className="props" style={{ padding: 40, textAlign: 'center' }}>Start the {ct ? 'container' : 'virtual machine'} to open its console.</div>)}
         {tab === 'activity' && <table className="dt" style={{ background: '#fff', border: '1px solid var(--line)' }}>
           <thead><tr><th>Action</th><th>Status</th><th>When</th><th>Log</th></tr></thead>
           <tbody>{jobs?.map(j => <tr key={j.id}><td className="mono">{j.kind}</td><td><Status state={j.status === 'running' ? 'running-job' : j.status} /></td><td className="muted">{ago(j.created_at)}</td>
@@ -129,14 +137,14 @@ export function VmDetail() {
           const body: any = {};
           if (size.vcpu !== vm.vcpu) body.vcpu = size.vcpu;
           if (size.memMiB !== vm.mem_mib) body.memMiB = size.memMiB;
-          if (size.diskGiB > vm.disk_gib) body.diskGiB = size.diskGiB;
+          if (size.diskGiB > disks[0].gib) body.diskGiB = size.diskGiB;
           await act('', body, 'PATCH', 'Resize requested'); setModal(null);
         }}>Apply</button></>}>
         <div className="form">
           <div className="row3">
             <Field label="vCPU" type="number" value={size.vcpu} onChange={e => setSize({ ...size, vcpu: Number(e.target.value) })} />
             <Field label="RAM (MiB)" type="number" step={1024} value={size.memMiB} onChange={e => setSize({ ...size, memMiB: Number(e.target.value) })} />
-            <Field label="Disk (GiB, grow only)" type="number" min={vm.disk_gib} value={size.diskGiB} onChange={e => setSize({ ...size, diskGiB: Number(e.target.value) })} />
+            <Field label={`${ct ? "Root" : "Boot"} disk (GiB, grow only)`} type="number" min={disks[0].gib} value={size.diskGiB} onChange={e => setSize({ ...size, diskGiB: Number(e.target.value) })} />
           </div>
           <div className="muted">CPU and RAM changes apply at the next reboot unless hot-plug is enabled in the guest.</div>
         </div>

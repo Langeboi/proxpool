@@ -1,13 +1,37 @@
 import { config as appConfig } from '../config.js';
-import { query } from '../db.js';
+import { query, tx } from '../db.js';
 import { clientFor } from '../proxmox/registry.js';
 import { Handler, JobKind, permanent } from './queue.js';
 import { parseCidr } from '../lib/ipam.js';
 
-/** Builds a Proxmox netX value for one of our networks. SDN vnets appear as bridges named after the vnet. */
-function nicValue(net: any, model = 'virtio') {
+type Disk = {
+  gib: number; storageClassId: string | null; storage?: string; bus?: 'scsi' | 'virtio' | 'sata';
+  cache?: string; discard?: boolean; ssd?: boolean; iothread?: boolean; backup?: boolean; mountPath?: string;
+};
+type Nic = { networkId: string; ip?: string; model?: string; mac?: string; firewall?: boolean; rateMBps?: number; mtu?: number };
+type Options = {
+  bios?: 'seabios' | 'ovmf'; machine?: 'i440fx' | 'q35'; ostype?: string; agent?: boolean; sockets?: number; balloonMiB?: number;
+  cpuLimit?: number; onboot?: boolean; protection?: boolean; unprivileged?: boolean; nesting?: boolean; swapMiB?: number; tags?: string;
+};
+
+/** Builds a Proxmox VM netX value. SDN vnets appear as bridges named after the vnet. */
+function nicValue(net: any, nic: Nic = { networkId: net.id }) {
   const bridge = net.kind === 'bridge' ? net.bridge : net.vnet;
-  return `${model},bridge=${bridge}${net.kind === 'bridge' && net.tag ? `,tag=${net.tag}` : ''},firewall=1`;
+  return [
+    nic.mac ? `${nic.model ?? 'virtio'}=${nic.mac}` : (nic.model ?? 'virtio'), `bridge=${bridge}`,
+    net.kind === 'bridge' && net.tag ? `tag=${net.tag}` : '', `firewall=${nic.firewall === false ? 0 : 1}`,
+    nic.rateMBps ? `rate=${nic.rateMBps}` : '', nic.mtu ? `mtu=${nic.mtu}` : '',
+  ].filter(Boolean).join(',');
+}
+
+/** Disk options shared by every VM disk line. */
+function qemuDiskOpts(d: Disk) {
+  const bus = d.bus ?? 'scsi';
+  return [
+    d.discard !== false ? 'discard=on' : '', d.ssd !== false && bus !== 'virtio' ? 'ssd=1' : '',
+    d.iothread !== false && bus !== 'sata' ? 'iothread=1' : '', d.cache && d.cache !== 'none' ? `cache=${d.cache}` : '',
+    d.backup === false ? 'backup=0' : '',
+  ].filter(Boolean);
 }
 
 async function vmRow(id: string) {
@@ -18,69 +42,123 @@ async function vmRow(id: string) {
   return vm;
 }
 
-/** Picks the Proxmox storage for a VM disk on a node: from its class, shared storage first. */
-async function pickStorage(vm: any): Promise<string> {
+/** Picks the Proxmox storage for one disk on the VM's node: the disk's own storage, or the best one of its policy. */
+async function pickStorage(vm: any, d: Disk, content: 'images' | 'rootdir' = 'images'): Promise<string> {
   const { rows } = await query(
     `SELECT s.name FROM storages s
-      WHERE s.cluster_id = $1 AND $2 = ANY(s.nodes) AND 'images' = ANY(s.content)
-        AND ($3::uuid IS NULL OR s.id = ANY(COALESCE((SELECT storage_ids FROM storage_classes WHERE id = $3), '{}'::uuid[])))
+      WHERE s.cluster_id = $1 AND $2 = ANY(s.nodes) AND $5 = ANY(s.content)
+        AND ($4::text IS NULL OR s.name = $4)
+        AND ($4::text IS NOT NULL OR $3::uuid IS NULL OR s.id = ANY(COALESCE((SELECT storage_ids FROM storage_classes WHERE id = $3), '{}'::uuid[])))
       ORDER BY s.shared DESC, (s.total_gib - s.used_gib) DESC LIMIT 1`,
-    [vm.cluster_id, vm.node, vm.storage_class]);
-  if (!rows[0]) throw permanent(`no storage for class on ${vm.node}`);
+    [vm.cluster_id, vm.node, d.storageClassId, d.storage ?? null, content]);
+  if (!rows[0]) throw permanent(`no ${content === 'rootdir' ? 'container' : 'disk'} storage ${d.storage ?? 'for the storage policy'} on ${vm.node}`);
   return rows[0].name;
+}
+
+/**
+ * Gives the guest the lowest free id from VMID_START up. One claim at a time per cluster, so guests
+ * created together never get the same id. Ids we gave out before count as taken even if Proxmox lost the guest.
+ */
+async function claimVmid(vm: any, pve: Awaited<ReturnType<typeof clientFor>>) {
+  return tx(async c => {
+    await c.query('SELECT pg_advisory_xact_lock(hashtext($1))', [`vmid:${vm.cluster_id}`]);
+    const { rows } = await c.query<{ vmid: number }>('SELECT vmid FROM vms WHERE cluster_id = $1 AND vmid IS NOT NULL', [vm.cluster_id]);
+    const vmid = await pve.nextVmid(appConfig.vmidStart, rows.map(r => r.vmid));
+    await c.query('UPDATE vms SET vmid = $2 WHERE id = $1', [vm.id, vmid]);
+    return vmid;
+  });
+}
+
+/** Pulls the guest's disks out of the row; rows from before multi-disk support have one disk. */
+function disksOf(vm: any): Disk[] {
+  const d = vm.disks as Disk[];
+  return d?.length ? d : [{ gib: vm.disk_gib, storageClassId: vm.storage_class }];
 }
 
 const createVm: Handler = async (job, log) => {
   const vm = await vmRow(job.vm_id!);
+  if (vm.kind === 'lxc') return createContainer(vm, log);
   const pve = await clientFor(vm.cluster_id);
   const spec = vm.spec as {
     source: { type: 'iso'; iso: string } | { type: 'template'; node: string; vmid: number } | { type: 'blank' };
-    cloudInit?: { user?: string; password?: string; sshKeys?: string; nameserver?: string };
-    nics: { networkId: string; ip?: string }[];
+    cloudInit?: { user?: string; password?: string; sshKeys?: string; nameserver?: string; searchdomain?: string };
+    nics: Nic[];
     start?: boolean;
   };
+  const o = (vm.options ?? {}) as Options;
+  const disks = disksOf(vm);
   await query(`UPDATE vms SET state = 'provisioning' WHERE id = $1`, [vm.id]);
-  const storage = await pickStorage(vm);
-  const vmid = vm.vmid ?? (await pve.nextVmid(appConfig.vmidStart));
-  await query('UPDATE vms SET vmid = $2 WHERE id = $1', [vm.id, vmid]);
-  await log(`placing ${vm.name} as ${vmid} on ${vm.node}, disk on ${storage}`);
+  const stores: string[] = [];
+  for (const d of disks) stores.push(await pickStorage(vm, d));
+  const vmid = vm.vmid ?? (await claimVmid(vm, pve));
+  await log(`placing ${vm.name} as ${vmid} on ${vm.node}, ${disks.length} disk(s) on ${[...new Set(stores)].join(', ')}`);
 
   const nets = await Promise.all(spec.nics.map(async (n, i) => {
     const { rows: [net] } = await query('SELECT * FROM networks WHERE id = $1', [n.networkId]);
     if (!net) throw permanent(`network ${n.networkId} not found`);
-    return { i, net, ip: n.ip };
+    return { i, net, nic: n };
   }));
+  const sockets = o.sockets && vm.vcpu % o.sockets === 0 ? o.sockets : 1;
+  const isWin = spec.source.type === 'iso' && /win/i.test(spec.source.iso);
   const config: Record<string, unknown> = {
-    name: vm.name, cores: vm.vcpu, sockets: 1, memory: vm.mem_mib, cpu: vm.cpu_model,
-    agent: 1, scsihw: 'virtio-scsi-single', ostype: 'l26',
+    name: vm.name, cores: vm.vcpu / sockets, sockets, memory: vm.mem_mib, cpu: vm.cpu_model,
+    agent: o.agent === false ? 0 : 1, scsihw: 'virtio-scsi-single', ostype: o.ostype ?? (isWin ? 'win11' : 'l26'),
+    bios: o.bios, machine: o.machine, balloon: o.balloonMiB, cpulimit: o.cpuLimit || undefined,
+    onboot: o.onboot ? 1 : undefined, protection: o.protection ? 1 : undefined, tags: o.tags || undefined,
   };
-  for (const { i, net, ip } of nets) {
-    config[`net${i}`] = nicValue(net);
-    if (net.cidr) {
-      config[`ipconfig${i}`] = ip ? `ip=${ip}/${parseCidr(net.cidr).prefix}${net.gateway && i === 0 ? `,gw=${net.gateway}` : ''}` : 'ip=dhcp';
+  for (const { i, net, nic } of nets) {
+    config[`net${i}`] = nicValue(net, nic);
+    // IP settings reach the guest through cloud-init; ISO and empty-disk installs set their own.
+    if (net.cidr && (spec.source.type === 'template' || spec.cloudInit)) {
+      config[`ipconfig${i}`] = nic.ip ? `ip=${nic.ip}/${parseCidr(net.cidr).prefix}${net.gateway && i === 0 ? `,gw=${net.gateway}` : ''}` : 'ip=dhcp';
     }
   }
-  if (spec.cloudInit?.user) config.ciuser = spec.cloudInit.user;
-  if (spec.cloudInit?.password) config.cipassword = spec.cloudInit.password;
+  const ci = spec.cloudInit;
+  if (ci?.user) config.ciuser = ci.user;
+  if (ci?.password) config.cipassword = ci.password;
   // Proxmox expects sshkeys URL-encoded inside the form value.
-  if (spec.cloudInit?.sshKeys) config.sshkeys = encodeURIComponent(spec.cloudInit.sshKeys).replace(/'/g, '%27');
-  if (spec.cloudInit?.nameserver) config.nameserver = spec.cloudInit.nameserver;
+  if (ci?.sshKeys) config.sshkeys = encodeURIComponent(ci.sshKeys).replace(/'/g, '%27');
+  if (ci?.nameserver) config.nameserver = ci.nameserver;
+  if (ci?.searchdomain) config.searchdomain = ci.searchdomain;
+  for (const k of Object.keys(config)) if (config[k] === undefined) delete config[k];
+
+  // Disk slots: scsi0, scsi1, virtio0, sata0 ... numbered per bus.
+  const used: Record<string, number> = {};
+  const slot = (bus: string) => `${bus}${(used[bus] = (used[bus] ?? -1) + 1)}`;
 
   if (spec.source.type === 'template') {
     const upid = await pve.post(`/nodes/${spec.source.node}/qemu/${spec.source.vmid}/clone`, {
-      newid: vmid, name: vm.name, target: vm.node, full: 1, storage, pool: vm.pve_pool,
+      newid: vmid, name: vm.name, target: vm.node, full: 1, storage: stores[0], pool: vm.pve_pool,
     });
     await log('cloning template');
     await pve.waitTask(spec.source.node, upid);
+    // The template's boot disk becomes disk 1: keep its volume, apply our options, grow it.
+    const cur = await pve.get<Record<string, any>>(`/nodes/${vm.node}/qemu/${vmid}/config`);
+    const bootKey = String(cur.boot ?? '').match(/order=([a-z]+\d+)/)?.[1]
+      ?? Object.keys(cur).find(k => /^(scsi|virtio|sata|ide)\d+$/.test(k) && !/media=cdrom|cloudinit/.test(String(cur[k])));
+    for (const k of Object.keys(cur)) { const m = k.match(/^(scsi|virtio|sata|ide)(\d+)$/); if (m) used[m[1]] = Math.max(used[m[1]] ?? -1, Number(m[2])); }
+    if (bootKey) {
+      const volid = String(cur[bootKey]).split(',')[0];
+      config[bootKey] = [volid, ...qemuDiskOpts(disks[0])].join(',');
+    }
+    disks.slice(1).forEach((d, j) => { config[slot(d.bus ?? 'scsi')] = [`${stores[j + 1]}:${d.gib}`, ...qemuDiskOpts(d)].join(','); });
+    if (o.bios === 'ovmf' && !cur.efidisk0) config.efidisk0 = `${stores[0]}:1,efitype=4m,pre-enrolled-keys=0`;
     await pve.post(`/nodes/${vm.node}/qemu/${vmid}/config`, config);
-    await pve.put(`/nodes/${vm.node}/qemu/${vmid}/resize`, { disk: 'scsi0', size: `${vm.disk_gib}G` }).catch(e => log(`resize skipped: ${e.message}`));
+    if (bootKey) await pve.put(`/nodes/${vm.node}/qemu/${vmid}/resize`, { disk: bootKey, size: `${disks[0].gib}G` }).catch(e => log(`resize skipped: ${e.message}`));
   } else {
+    const diskCfg: Record<string, string> = {};
+    let boot = '';
+    disks.forEach((d, j) => {
+      const k = slot(d.bus ?? 'scsi');
+      if (j === 0) boot = k;
+      diskCfg[k] = [`${stores[j]}:${d.gib}`, ...qemuDiskOpts(d)].join(',');
+    });
     const upid = await pve.post(`/nodes/${vm.node}/qemu`, {
-      vmid, pool: vm.pve_pool, ...config,
-      scsi0: `${storage}:${vm.disk_gib},iothread=1,discard=on`,
-      ide0: spec.cloudInit ? `${storage}:cloudinit` : undefined,
+      vmid, pool: vm.pve_pool, ...config, ...diskCfg,
+      efidisk0: o.bios === 'ovmf' ? `${stores[0]}:1,efitype=4m,pre-enrolled-keys=${isWin ? 1 : 0}` : undefined,
+      ide0: ci ? `${stores[0]}:cloudinit` : undefined,
       ide2: spec.source.type === 'iso' ? `${spec.source.iso},media=cdrom` : undefined,
-      boot: spec.source.type === 'iso' ? 'order=scsi0;ide2' : 'order=scsi0',
+      boot: spec.source.type === 'iso' ? `order=${boot};ide2` : `order=${boot}`,
     });
     await log('creating VM');
     await pve.waitTask(vm.node, upid);
@@ -92,11 +170,57 @@ const createVm: Handler = async (job, log) => {
   await query(`UPDATE vms SET state = $2 WHERE id = $1`, [vm.id, spec.start === false ? 'stopped' : 'running']);
 };
 
+/** Creates an LXC container from a container template, with a root disk and optional mount points. */
+async function createContainer(vm: any, log: (l: string) => Promise<void>) {
+  const pve = await clientFor(vm.cluster_id);
+  const spec = vm.spec as { source: { type: 'vztmpl'; volid: string }; cloudInit?: { password?: string; sshKeys?: string; nameserver?: string; searchdomain?: string }; nics: Nic[]; start?: boolean };
+  const o = (vm.options ?? {}) as Options;
+  const disks = disksOf(vm);
+  await query(`UPDATE vms SET state = 'provisioning' WHERE id = $1`, [vm.id]);
+  const stores: string[] = [];
+  for (const d of disks) stores.push(await pickStorage(vm, d, 'rootdir'));
+  const vmid = vm.vmid ?? (await claimVmid(vm, pve));
+  await log(`placing container ${vm.name} as ${vmid} on ${vm.node}`);
+
+  const mountOpts = (d: Disk) => [d.discard !== false ? 'mountoptions=discard;noatime' : '', d.backup === false ? 'backup=0' : ''].filter(Boolean);
+  const cfg: Record<string, unknown> = {
+    vmid, hostname: vm.name, ostemplate: spec.source.volid, pool: vm.pve_pool,
+    cores: vm.vcpu, memory: vm.mem_mib, swap: o.swapMiB ?? 512, cpulimit: o.cpuLimit || undefined,
+    unprivileged: o.unprivileged === false ? 0 : 1, features: o.nesting === false ? undefined : 'nesting=1',
+    onboot: o.onboot ? 1 : undefined, protection: o.protection ? 1 : undefined, tags: o.tags || undefined,
+    rootfs: [`${stores[0]}:${disks[0].gib}`, ...mountOpts(disks[0])].join(','),
+    password: spec.cloudInit?.password, 'ssh-public-keys': spec.cloudInit?.sshKeys,
+    nameserver: spec.cloudInit?.nameserver, searchdomain: spec.cloudInit?.searchdomain,
+  };
+  disks.slice(1).forEach((d, j) => {
+    cfg[`mp${j}`] = [`${stores[j + 1]}:${d.gib}`, `mp=${d.mountPath ?? `/mnt/data${j + 1}`}`, ...mountOpts(d)].join(',');
+  });
+  for (const [i, n] of spec.nics.entries()) {
+    const { rows: [net] } = await query('SELECT * FROM networks WHERE id = $1', [n.networkId]);
+    if (!net) throw permanent(`network ${n.networkId} not found`);
+    const ip = n.ip ? `ip=${n.ip}/${parseCidr(net.cidr).prefix}` : net.cidr ? 'ip=dhcp' : '';
+    cfg[`net${i}`] = [
+      `name=eth${i}`, `bridge=${net.kind === 'bridge' ? net.bridge : net.vnet}`, net.kind === 'bridge' && net.tag ? `tag=${net.tag}` : '',
+      n.mac ? `hwaddr=${n.mac}` : '', ip, n.ip && net.gateway && i === 0 ? `gw=${net.gateway}` : '',
+      `firewall=${n.firewall === false ? 0 : 1}`, n.rateMBps ? `rate=${n.rateMBps}` : '', n.mtu ? `mtu=${n.mtu}` : '',
+    ].filter(Boolean).join(',');
+  }
+  for (const k of Object.keys(cfg)) if (cfg[k] === undefined) delete cfg[k];
+  await log('creating container');
+  await pve.waitTask(vm.node, await pve.post(`/nodes/${vm.node}/lxc`, cfg));
+  if (spec.start !== false) {
+    await pve.waitTask(vm.node, await pve.post(`/nodes/${vm.node}/lxc/${vmid}/status/start`));
+    await log('started');
+  }
+  await query(`UPDATE vms SET state = $2 WHERE id = $1`, [vm.id, spec.start === false ? 'stopped' : 'running']);
+}
+
 const power: Handler = async (job, log) => {
   const vm = await vmRow(job.vm_id!);
   const pve = await clientFor(vm.cluster_id);
   const action = job.payload.action as 'start' | 'stop' | 'shutdown' | 'reboot' | 'reset' | 'suspend' | 'resume';
-  await pve.waitTask(vm.node, await pve.post(`/nodes/${vm.node}/qemu/${vm.vmid}/status/${action}`));
+  if (vm.kind === 'lxc' && action === 'reset') throw permanent('containers have no reset; use reboot');
+  await pve.waitTask(vm.node, await pve.post(`/nodes/${vm.node}/${vm.kind}/${vm.vmid}/status/${action}`));
   await log(`${action} done`);
   const state = { start: 'running', resume: 'running', reboot: 'running', reset: 'running', stop: 'stopped', shutdown: 'stopped', suspend: 'stopped' }[action];
   await query('UPDATE vms SET state = $2 WHERE id = $1', [vm.id, state]);
@@ -109,13 +233,14 @@ const migrate: Handler = async (job, log) => {
   const { rows: [target] } = await query('SELECT id, name FROM nodes WHERE id = $1', [job.payload.targetNodeId]);
   if (!target) throw permanent('target node not found');
   if (target.name === vm.node) return log('already on target');
-  const status = await pve.get(`/nodes/${vm.node}/qemu/${vm.vmid}/status/current`);
+  const status = await pve.get(`/nodes/${vm.node}/${vm.kind}/${vm.vmid}/status/current`);
   const online = status.status === 'running';
   await query(`UPDATE vms SET state = 'migrating' WHERE id = $1`, [vm.id]);
-  await log(`moving ${vm.name} ${vm.node} -> ${target.name} (${online ? 'live' : 'offline'})`);
-  const upid = await pve.post(`/nodes/${vm.node}/qemu/${vm.vmid}/migrate`, {
-    target: target.name, online: online ? 1 : 0, 'with-local-disks': 1,
-  });
+  // Containers can't move live: Proxmox stops them, moves them and starts them again (a short restart).
+  await log(`moving ${vm.name} ${vm.node} -> ${target.name} (${!online ? 'offline' : vm.kind === 'lxc' ? 'restart' : 'live'})`);
+  const upid = await pve.post(`/nodes/${vm.node}/${vm.kind}/${vm.vmid}/migrate`, vm.kind === 'lxc'
+    ? { target: target.name, restart: online ? 1 : 0 }
+    : { target: target.name, online: online ? 1 : 0, 'with-local-disks': 1 });
   await pve.waitTask(vm.node, upid, 6 * 3600_000);
   await query(`UPDATE vms SET node_id = $2, state = $3 WHERE id = $1`, [vm.id, target.id, online ? 'running' : 'stopped']);
   await log('migration done');
@@ -128,10 +253,19 @@ const update: Handler = async (job, log) => {
   const cfg: Record<string, unknown> = {};
   if (vcpu) cfg.cores = vcpu;
   if (memMiB) cfg.memory = memMiB;
-  if (Object.keys(cfg).length) await pve.post(`/nodes/${vm.node}/qemu/${vm.vmid}/config`, cfg);
-  if (diskGiB) await pve.put(`/nodes/${vm.node}/qemu/${vm.vmid}/resize`, { disk: 'scsi0', size: `${diskGiB}G` });
-  await query('UPDATE vms SET vcpu = COALESCE($2, vcpu), mem_mib = COALESCE($3, mem_mib), disk_gib = COALESCE($4, disk_gib) WHERE id = $1',
-    [vm.id, vcpu ?? null, memMiB ?? null, diskGiB ?? null]);
+  if (Object.keys(cfg).length) await pve.put(`/nodes/${vm.node}/${vm.kind}/${vm.vmid}/config`, cfg);
+  let bootDisk = 'rootfs';
+  if (vm.kind === 'qemu') {
+    const cur = await pve.get<Record<string, any>>(`/nodes/${vm.node}/qemu/${vm.vmid}/config`).catch(() => ({} as Record<string, any>));
+    bootDisk = String(cur.boot ?? '').match(/order=([a-z]+\d+)/)?.[1] ?? 'scsi0';
+  }
+  if (diskGiB) {
+    await pve.put(`/nodes/${vm.node}/${vm.kind}/${vm.vmid}/resize`, { disk: bootDisk, size: `${diskGiB}G` });
+    const disks = disksOf(vm);
+    disks[0] = { ...disks[0], gib: diskGiB };
+    await query('UPDATE vms SET disks = $2, disk_gib = $3 WHERE id = $1', [vm.id, JSON.stringify(disks), disks.reduce((a, d) => a + d.gib, 0)]);
+  }
+  await query('UPDATE vms SET vcpu = COALESCE($2, vcpu), mem_mib = COALESCE($3, mem_mib) WHERE id = $1', [vm.id, vcpu ?? null, memMiB ?? null]);
   await log('config updated (CPU/RAM changes apply at next reboot unless hot-plug is enabled)');
 };
 
@@ -139,9 +273,9 @@ const remove: Handler = async (job, log) => {
   const vm = await vmRow(job.vm_id!);
   if (vm.vmid && vm.node) {
     const pve = await clientFor(vm.cluster_id);
-    const st = await pve.get(`/nodes/${vm.node}/qemu/${vm.vmid}/status/current`).catch(() => null);
-    if (st?.status === 'running') await pve.waitTask(vm.node, await pve.post(`/nodes/${vm.node}/qemu/${vm.vmid}/status/stop`));
-    if (st) await pve.waitTask(vm.node, await pve.del(`/nodes/${vm.node}/qemu/${vm.vmid}`, { purge: 1, 'destroy-unreferenced-disks': 1 }));
+    const st = await pve.get(`/nodes/${vm.node}/${vm.kind}/${vm.vmid}/status/current`).catch(() => null);
+    if (st?.status === 'running') await pve.waitTask(vm.node, await pve.post(`/nodes/${vm.node}/${vm.kind}/${vm.vmid}/status/stop`));
+    if (st) await pve.waitTask(vm.node, await pve.del(`/nodes/${vm.node}/${vm.kind}/${vm.vmid}`, { purge: 1, 'destroy-unreferenced-disks': 1 }));
   }
   await query(`UPDATE vms SET state = 'deleted', node_id = NULL WHERE id = $1`, [vm.id]);
   await query('DELETE FROM ip_allocations WHERE vm_id = $1', [vm.id]);

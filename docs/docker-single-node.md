@@ -101,6 +101,24 @@ To set your own values instead, copy `.env.docker.example` to `.env`, fill it in
 4. Go to **Infrastructure > Storage policies** and create a policy pointing at your VM storage (for example `local-lvm`).
 5. Create a tenant under **Infrastructure > Tenants**, then a network and a VM under **Compute**.
 
+## Capacity in a lab
+
+By default ProxMAXX counts a node as full by what it **actually uses** right now, not by the configured
+size of its guests. Idle lab VMs leave room for more, so assigning 48 vCPU to an 8-thread node is fine.
+A new guest still needs its full RAM free at that moment (plus the reserve, 4 GiB by default), and no node
+takes new guests while its CPU is above 90%. You can switch to "configured size" with overcommit ratios
+under **Infrastructure > Placement** when you run something that must never be squeezed.
+
+## Containers, disks and images
+
+- Pick a **container template** as the image (or use **Compute > Containers**) to create an LXC container.
+  Get templates under **Compute > Images > Add image > Container template**.
+- Add several **disks** (or mount points for containers). Each can sit on its own storage policy; under
+  **Advanced** you pick the exact storage, bus, cache, discard, SSD emulation, IO thread and backup.
+- Every part of the create dialog has an **Advanced** section: firmware (BIOS/UEFI), machine type and guest
+  agent under Image; CPU type, sockets, CPU limit and ballooning under Flavor; model, MAC, rate limit, MTU
+  and firewall per network interface; DNS and search domain under Access.
+
 ## Networks on one node
 
 - **Tenant networks (VXLAN)** use Proxmox SDN. On one node they work as private networks between the VMs

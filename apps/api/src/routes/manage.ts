@@ -168,28 +168,66 @@ export async function manageRoutes(app: FastifyInstance) {
     return { ...v, ips };
   });
 
+  const diskSchema = z.object({
+    gib: z.number().int().min(1).max(65536),
+    storageClassId: z.string().uuid().nullable().default(null),
+    /** Advanced: a specific Proxmox storage instead of "any storage in the policy". */
+    storage: z.string().regex(/^[\w.-]+$/).optional(),
+    bus: z.enum(['scsi', 'virtio', 'sata']).default('scsi'),
+    cache: z.enum(['none', 'writeback', 'writethrough', 'directsync', 'unsafe']).default('none'),
+    discard: z.boolean().default(true),
+    ssd: z.boolean().default(true),
+    iothread: z.boolean().default(true),
+    backup: z.boolean().default(true),
+    /** Containers: where an extra disk is mounted, e.g. /data. */
+    mountPath: z.string().regex(/^\/[\w\/.-]*$/).optional(),
+  });
   const createVm = z.object({
     tenantId: z.string().uuid(), clusterId: z.string().uuid(), name: z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9.-]{0,62}$/, 'use letters, digits, dots and dashes'),
-    vcpu: z.number().int().min(1).max(512), memMiB: z.number().int().min(256), diskGiB: z.number().int().min(1),
+    kind: z.enum(['qemu', 'lxc']).default('qemu'),
+    vcpu: z.number().int().min(1).max(512), memMiB: z.number().int().min(64),
+    /** Older clients send one disk as diskGiB + storageClassId. */
+    diskGiB: z.number().int().min(1).optional(),
     storageClassId: z.string().uuid().nullable().default(null),
+    disks: z.array(diskSchema).min(1).max(16).optional(),
     cpuModel: z.string().default('x86-64-v2-AES'),
     antiAffinity: z.string().optional(),
     pinNodeId: z.string().uuid().optional(),
     source: z.discriminatedUnion('type', [
       z.object({ type: z.literal('iso'), iso: z.string() }),
       z.object({ type: z.literal('template'), node: z.string(), vmid: z.number().int() }),
+      z.object({ type: z.literal('vztmpl'), volid: z.string() }),
       z.object({ type: z.literal('blank') }),
     ]),
-    cloudInit: z.object({ user: z.string().optional(), password: z.string().optional(), sshKeys: z.string().optional(), nameserver: z.string().optional() }).optional(),
+    options: z.object({
+      bios: z.enum(['seabios', 'ovmf']), machine: z.enum(['i440fx', 'q35']), ostype: z.string().regex(/^[\w]+$/),
+      agent: z.boolean(), sockets: z.number().int().min(1).max(4), balloonMiB: z.number().int().min(0),
+      cpuLimit: z.number().min(0).max(512), onboot: z.boolean(), protection: z.boolean(),
+      unprivileged: z.boolean(), nesting: z.boolean(), swapMiB: z.number().int().min(0),
+      tags: z.string().regex(/^[\w;,. -]*$/),
+    }).partial().default({}),
+    cloudInit: z.object({ user: z.string().optional(), password: z.string().optional(), sshKeys: z.string().optional(), nameserver: z.string().optional(), searchdomain: z.string().optional() }).optional(),
     sshKeyIds: z.array(z.string().uuid()).default([]),
-    nics: z.array(z.object({ networkId: z.string().uuid(), ipMode: z.enum(['auto', 'dhcp', 'none']).default('auto') })).min(1).max(8),
+    nics: z.array(z.object({
+      networkId: z.string().uuid(), ipMode: z.enum(['auto', 'dhcp', 'none']).default('auto'),
+      model: z.enum(['virtio', 'e1000', 'vmxnet3', 'rtl8139']).default('virtio'),
+      mac: z.string().regex(/^([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}$/).optional(),
+      firewall: z.boolean().default(true), rateMBps: z.number().positive().optional(), mtu: z.number().int().min(576).max(9000).optional(),
+    })).min(1).max(8),
     start: z.boolean().default(true),
+  }).superRefine((b, ctx) => {
+    if (!b.disks && !b.diskGiB) ctx.addIssue({ code: 'custom', message: 'add at least one disk' });
+    if ((b.kind === 'lxc') !== (b.source.type === 'vztmpl')) ctx.addIssue({ code: 'custom', message: 'containers start from a container template, VMs from an image' });
   });
 
   /** Create a VM: quota check, placement and resource reservation in one transaction, then a job does the Proxmox work. */
   app.post('/vms', async (req, reply) => {
     const b = createVm.parse(req.body);
-    const storages = await classStorages(b.storageClassId);
+    const disks = b.disks ?? [diskSchema.parse({ gib: b.diskGiB, storageClassId: b.storageClassId })];
+    const diskGiB = disks.reduce((a, d) => a + d.gib, 0);
+    // Every disk needs a storage the node can reach: its own storage if set, else any storage of its policy.
+    const sets = await Promise.all(disks.map(async d => (d.storage ? [d.storage] : await classStorages(d.storageClassId))));
+    const [storages, ...moreStorages] = sets;
     const policy = await loadPolicy();
     const vm = await tx(async c => {
       // One placement at a time per cluster, so two creates never take the same last slot.
@@ -204,7 +242,7 @@ export async function manageRoutes(app: FastifyInstance) {
       const over = [
         t.quota_vcpu != null && t.vcpu + b.vcpu > t.quota_vcpu && 'vCPU',
         t.quota_mem_mib != null && Number(t.mem) + b.memMiB > Number(t.quota_mem_mib) && 'memory',
-        t.quota_disk_gib != null && Number(t.disk) + b.diskGiB > Number(t.quota_disk_gib) && 'disk',
+        t.quota_disk_gib != null && Number(t.disk) + diskGiB > Number(t.quota_disk_gib) && 'disk',
         t.quota_vms != null && t.n + 1 > t.quota_vms && 'VM count',
       ].filter(Boolean);
       if (over.length) throw httpError(422, `tenant quota exceeded: ${over.join(', ')}`);
@@ -219,17 +257,18 @@ export async function manageRoutes(app: FastifyInstance) {
 
       let nodeId = b.pinNodeId ?? null;
       const nodes = await loadPool(b.clusterId);
-      const result = place(nodes.filter(n => !nodeId || n.id === nodeId), { vcpu: b.vcpu, memMiB: b.memMiB, storages, antiAffinity: b.antiAffinity }, policy);
+      const result = place(nodes.filter(n => !nodeId || n.id === nodeId), { vcpu: b.vcpu, memMiB: b.memMiB, storages, moreStorages, antiAffinity: b.antiAffinity }, policy);
       if (!result.node) throw httpError(409, explain(result));
       nodeId = result.node.id;
 
       const { rows: [v] } = await c.query(
-        `INSERT INTO vms (tenant_id, cluster_id, node_id, name, vcpu, mem_mib, disk_gib, storage_class, cpu_model, pinned, anti_affinity, spec)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12) RETURNING *`,
-        [b.tenantId, b.clusterId, nodeId, b.name, b.vcpu, b.memMiB, b.diskGiB, b.storageClassId, b.cpuModel, !!b.pinNodeId, b.antiAffinity ?? null, {}]);
+        `INSERT INTO vms (tenant_id, cluster_id, node_id, name, kind, vcpu, mem_mib, disk_gib, storage_class, cpu_model, pinned, anti_affinity, spec, disks, options)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15) RETURNING *`,
+        [b.tenantId, b.clusterId, nodeId, b.name, b.kind, b.vcpu, b.memMiB, diskGiB, disks[0].storageClassId, b.cpuModel, !!b.pinNodeId, b.antiAffinity ?? null, {},
+          JSON.stringify(disks), b.options]);
 
       // IPAM: give each NIC a static address from its subnet unless DHCP was chosen.
-      const nics: { networkId: string; ip?: string }[] = [];
+      const nics: (typeof b.nics[number] & { ip?: string })[] = [];
       for (const nic of b.nics) {
         const { rows: [net] } = await c.query('SELECT id, cidr::text, host(gateway) AS gateway, host(pool_start) AS pool_start, host(pool_end) AS pool_end FROM networks WHERE id = $1 FOR UPDATE', [nic.networkId]);
         let ip: string | undefined;
@@ -239,7 +278,7 @@ export async function manageRoutes(app: FastifyInstance) {
           if (!ip) throw httpError(409, 'no free IP addresses in the subnet');
           await c.query('INSERT INTO ip_allocations (network_id, address, vm_id) VALUES ($1,$2,$3)', [net.id, ip, v.id]);
         }
-        nics.push({ networkId: net.id, ip });
+        nics.push({ ...nic, ip });
       }
       let cloudInit = b.cloudInit;
       if (b.sshKeyIds.length) {
@@ -248,7 +287,7 @@ export async function manageRoutes(app: FastifyInstance) {
       }
       // DNS servers of the first network with any become the VM's nameservers.
       if (cloudInit && !cloudInit.nameserver) {
-        const { rows: [d] } = await c.query(`SELECT array_to_string(ARRAY(SELECT host(x) FROM unnest(dns) x), ' ') AS dns FROM networks WHERE id = ANY($1) AND cardinality(dns) > 0 LIMIT 1`, [b.nics.map(n => n.networkId)]);
+        const { rows: [d] } = await c.query(`SELECT array_to_string(ARRAY(SELECT host(x) FROM unnest(dns) x), ' ') AS dns FROM networks WHERE id = ANY($1) AND cardinality(dns) > 0 ORDER BY array_position($1::uuid[], id) LIMIT 1`, [b.nics.map(n => n.networkId)]);
         if (d?.dns) cloudInit = { ...cloudInit, nameserver: d.dns };
       }
       const spec = { source: b.source, cloudInit, nics, start: b.start };
@@ -282,7 +321,7 @@ export async function manageRoutes(app: FastifyInstance) {
   });
 
   app.patch<{ Params: { id: string } }>('/vms/:id', async (req, reply) => {
-    const b = z.object({ vcpu: z.number().int().min(1).optional(), memMiB: z.number().int().min(256).optional(), diskGiB: z.number().int().min(1).optional(), pinned: z.boolean().optional() }).parse(req.body);
+    const b = z.object({ vcpu: z.number().int().min(1).optional(), memMiB: z.number().int().min(64).optional(), diskGiB: z.number().int().min(1).optional(), pinned: z.boolean().optional() }).parse(req.body);
     if (b.pinned !== undefined) await query('UPDATE vms SET pinned = $2 WHERE id = $1', [req.params.id, b.pinned]);
     if (b.vcpu || b.memMiB || b.diskGiB) {
       reply.code(202);

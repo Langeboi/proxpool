@@ -6,6 +6,7 @@ import { NodeState, PlacementPolicy } from './placement.js';
 export async function loadPool(clusterId: string): Promise<NodeState[]> {
   const { rows } = await query(
     `SELECT n.id, n.name, n.online, n.maintenance, n.cpu_threads, n.mem_total_mib, n.cpu_load,
+            n.mem_used_mib + COALESCE(SUM(v.mem_mib) FILTER (WHERE v.state IN ('pending','provisioning')), 0) AS mem_used,
             (n.foreign_vcpu + COALESCE(SUM(v.vcpu), 0))::int AS vcpu_alloc, (n.foreign_mem_mib + COALESCE(SUM(v.mem_mib), 0))::bigint AS mem_alloc,
             (SELECT COALESCE(jsonb_object_agg(g.k, g.c), '{}') FROM
                (SELECT anti_affinity AS k, count(*)::int AS c FROM vms
@@ -19,6 +20,7 @@ export async function loadPool(clusterId: string): Promise<NodeState[]> {
   return rows.map(r => ({
     id: r.id, name: r.name, online: r.online, maintenance: r.maintenance,
     cpuThreads: r.cpu_threads, memTotalMiB: Number(r.mem_total_mib), cpuLoad: r.cpu_load,
+    memUsedMiB: Number(r.mem_used),
     vcpuAllocated: r.vcpu_alloc, memAllocatedMiB: Number(r.mem_alloc), storages: r.storages, groups: r.groups,
   }));
 }
@@ -28,6 +30,7 @@ export async function loadPolicy(): Promise<PlacementPolicy & { rebalanceMode: s
   return {
     strategy: p.strategy, cpuOvercommit: p.cpu_overcommit, memOvercommit: p.mem_overcommit,
     memReservedMiB: p.mem_reserved_mib, rebalanceMode: p.rebalance_mode, rebalanceMemPct: p.rebalance_mem_pct,
+    capacityMode: p.capacity_mode, maxCpuLoad: p.max_cpu_load,
   };
 }
 

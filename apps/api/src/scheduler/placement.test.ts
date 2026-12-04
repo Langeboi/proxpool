@@ -79,3 +79,33 @@ describe('planRebalance', () => {
     expect(stuck).toEqual(['wide']);
   });
 });
+
+describe('usage mode (lab)', () => {
+  const lab = { ...defaultPolicy, capacityMode: 'usage' as const, maxCpuLoad: 0.9 };
+
+  it('places on an overcommitted node when the guests are idle', () => {
+    // 48 vCPU and 53 GiB configured on an 8-thread, 32 GiB node, but only 18 GiB actually in use.
+    const n = node('think', 8, 32, { vcpuAllocated: 48, memAllocatedMiB: 53 * GiB, memUsedMiB: 18 * GiB, cpuLoad: 0.3 });
+    expect(place([n], { vcpu: 4, memMiB: 8 * GiB, storages: [] }, lab).node?.name).toBe('think');
+    expect(place([n], { vcpu: 4, memMiB: 8 * GiB, storages: [] }, defaultPolicy).node).toBeUndefined();
+  });
+
+  it('still needs the new guest RAM free right now, plus the reserve', () => {
+    const n = node('think', 8, 32, { memUsedMiB: 26 * GiB });
+    expect(explain(place([n], { vcpu: 2, memMiB: 4 * GiB, storages: [] }, lab))).toContain('no free memory');
+  });
+
+  it('skips a node whose CPU is busy', () => {
+    const n = node('busy', 8, 64, { memUsedMiB: 4 * GiB, cpuLoad: 0.95 });
+    expect(explain(place([n], { vcpu: 2, memMiB: 2 * GiB, storages: [] }, lab))).toContain('no CPU headroom');
+  });
+
+  it('keeps the core rule: never more vCPUs than threads', () => {
+    expect(place([node('small', 4, 64, { memUsedMiB: 0 })], { vcpu: 6, memMiB: GiB, storages: [] }, lab).node).toBeUndefined();
+  });
+
+  it('every disk needs a reachable storage', () => {
+    const nodes = [node('a', 8, 64, { storages: ['local-lvm'] }), node('b', 8, 64, { storages: ['local-lvm', 'tank'] })];
+    expect(place(nodes, { vcpu: 1, memMiB: GiB, storages: ['local-lvm'], moreStorages: [['tank']] }, lab).node?.name).toBe('b');
+  });
+});

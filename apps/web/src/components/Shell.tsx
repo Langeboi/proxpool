@@ -12,6 +12,7 @@ const sections = {
     title: 'Compute',
     links: [
       { to: '/compute/vms', label: 'Virtual machines', icon: <Icon.cube size={18} /> },
+      { to: '/compute/containers', label: 'Containers', icon: <Icon.box size={18} /> },
       { to: '/compute/images', label: 'Images', icon: <Icon.disc size={18} /> },
       { to: '/compute/volumes', label: 'Volumes', icon: <Icon.drive size={18} /> },
       { to: '/compute/networks', label: 'Networks', icon: <Icon.network size={18} /> },
@@ -34,7 +35,7 @@ export function Shell() {
   const loc = useLocation();
   const nav = useNavigate();
   const { tenantId, setTenantId } = useScope();
-  const { data: tenants } = useApi<any[]>('/tenants');
+  const { data: tenants } = useApi<any[]>('/tenants', 30000);
   const { data: jobs } = useApi<any[]>('/jobs?limit=8', 8000);
   const [collapsed, setCollapsed] = useState(false);
   const key = loc.pathname.startsWith('/compute') ? 'compute' : loc.pathname.startsWith('/infra') ? 'infra' : null;

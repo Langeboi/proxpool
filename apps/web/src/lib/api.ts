@@ -22,6 +22,8 @@ export async function api<T = any>(path: string, opts: { method?: string; body?:
   }
   const data = await res.json().catch(() => ({}));
   if (!res.ok) throw new ApiError(res.status, data.error ?? res.statusText);
+  // Any change tells open lists of the same kind to refresh (e.g. a new tenant shows in the header switcher at once).
+  if (opts.method !== 'GET' && (opts.method || opts.body)) window.dispatchEvent(new CustomEvent('pp:changed', { detail: path }));
   return data as T;
 }
 

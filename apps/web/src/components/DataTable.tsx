@@ -37,7 +37,7 @@ export function DataTable<T>({
   rows: T[] | undefined;
   columns: Column<T>[];
   rowKey: (r: T) => string;
-  icon?: ReactNode;
+  icon?: ReactNode | ((row: T) => ReactNode);
   onRowClick?: (r: T) => void;
   actions?: RowAction<T>[];
   filters?: Filter<T>[];
@@ -127,7 +127,7 @@ export function DataTable<T>({
               <tr key={k} className={onRowClick ? 'clickable' : ''} onClick={() => onRowClick?.(r)}>
                 <td className="cb" onClick={e => e.stopPropagation()}><input type="checkbox" checked={selected.has(k)} onChange={() => { const n = new Set(selected); n.has(k) ? n.delete(k) : n.add(k); setSelected(n); }} /></td>
                 {visible.map((c, i) => (
-                  <td key={c.key} className={c.num ? 'num' : ''}>{i === 0 && icon ? <span className="name-cell">{icon}<span className="trunc">{c.render(r)}</span></span> : c.render(r)}</td>
+                  <td key={c.key} className={c.num ? 'num' : ''}>{i === 0 && icon ? <span className="name-cell">{typeof icon === 'function' ? icon(r) : icon}<span className="trunc">{c.render(r)}</span></span> : c.render(r)}</td>
                 ))}
                 <td className="tools">
                   {acts.length > 0 && <Menu trigger={<button className="dots" aria-label="Actions"><svg width="20" height="20" viewBox="0 0 24 24"><circle cx="5" cy="12" r="1.7" fill="currentColor" /><circle cx="12" cy="12" r="1.7" fill="currentColor" /><circle cx="19" cy="12" r="1.7" fill="currentColor" /></svg></button>}>

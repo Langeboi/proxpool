@@ -14,8 +14,10 @@ export interface NodeState {
   /** Sum of vCPUs / memory already committed to VMs on this node (including reservations). */
   vcpuAllocated: number;
   memAllocatedMiB: number;
-  /** 0..1 live CPU load, used only as a tie-breaker. */
+  /** 0..1 live CPU load. A tie-breaker, and the CPU limit in usage mode. */
   cpuLoad: number;
+  /** Memory actually in use on the host right now (all guests and the host), plus VMs we are still creating. */
+  memUsedMiB?: number;
   /** Proxmox storage ids usable from this node. */
   storages: string[];
   /** Anti-affinity group name -> number of VMs of that group on this node. */
@@ -27,6 +29,8 @@ export interface PlacementRequest {
   memMiB: number;
   /** Any of these storages will do (the storage class resolved to storage ids). Empty = no storage constraint. */
   storages: string[];
+  /** Extra disks: the node must also reach one storage of each of these sets. */
+  moreStorages?: string[][];
   antiAffinity?: string;
   /** Nodes that must not be chosen (e.g. the node a VM is moving away from). */
   excludeNodeIds?: string[];
@@ -37,6 +41,13 @@ export interface PlacementPolicy {
   cpuOvercommit: number;
   memOvercommit: number;
   memReservedMiB: number;
+  /**
+   * committed: count the configured size of every VM (safe, for production).
+   * usage: count what nodes actually use right now, so idle lab VMs leave room for more (overcommit).
+   */
+  capacityMode?: 'committed' | 'usage';
+  /** Usage mode: CPU load above which a node takes no new VMs. */
+  maxCpuLoad?: number;
 }
 
 export const defaultPolicy: PlacementPolicy = {
@@ -67,7 +78,13 @@ export function vcpuCapacity(n: NodeState, p: PlacementPolicy) {
 }
 
 export function memCapacityMiB(n: NodeState, p: PlacementPolicy) {
+  if (p.capacityMode === 'usage') return Math.max(0, n.memTotalMiB - p.memReservedMiB);
   return Math.floor((n.memTotalMiB - p.memReservedMiB) * p.memOvercommit);
+}
+
+/** Memory the policy counts as taken on a node. */
+export function memTakenMiB(n: NodeState, p: PlacementPolicy) {
+  return p.capacityMode === 'usage' ? (n.memUsedMiB ?? n.memAllocatedMiB) : n.memAllocatedMiB;
 }
 
 export function check(n: NodeState, r: PlacementRequest, p: PlacementPolicy): Rejection | null {
@@ -76,16 +93,20 @@ export function check(n: NodeState, r: PlacementRequest, p: PlacementPolicy): Re
   if (r.excludeNodeIds?.includes(n.id)) return 'excluded';
   // The core rule: a 6 vCPU VM never lands on a 4-thread host, whatever the overcommit.
   if (r.vcpu > n.cpuThreads) return 'too-few-cores';
-  if (n.vcpuAllocated + r.vcpu > vcpuCapacity(n, p)) return 'cpu-full';
-  if (n.memAllocatedMiB + r.memMiB > memCapacityMiB(n, p)) return 'memory-full';
-  if (r.storages.length && !r.storages.some(s => n.storages.includes(s))) return 'no-storage';
+  if (p.capacityMode === 'usage') {
+    if (n.cpuLoad >= (p.maxCpuLoad ?? 0.9)) return 'cpu-full';
+  } else if (n.vcpuAllocated + r.vcpu > vcpuCapacity(n, p)) return 'cpu-full';
+  if (memTakenMiB(n, p) + r.memMiB > memCapacityMiB(n, p)) return 'memory-full';
+  for (const set of [r.storages, ...(r.moreStorages ?? [])]) {
+    if (set.length && !set.some(s => n.storages.includes(s))) return 'no-storage';
+  }
   return null;
 }
 
 /** Higher is better. Free share after placement, weighted towards memory (the scarce resource). */
 export function score(n: NodeState, r: PlacementRequest, p: PlacementPolicy): number {
-  const memFree = 1 - (n.memAllocatedMiB + r.memMiB) / memCapacityMiB(n, p);
-  const cpuFree = 1 - (n.vcpuAllocated + r.vcpu) / vcpuCapacity(n, p);
+  const memFree = 1 - (memTakenMiB(n, p) + r.memMiB) / (memCapacityMiB(n, p) || 1);
+  const cpuFree = p.capacityMode === 'usage' ? 1 - n.cpuLoad : 1 - (n.vcpuAllocated + r.vcpu) / vcpuCapacity(n, p);
   const headroom = 0.6 * memFree + 0.3 * cpuFree + 0.1 * (1 - n.cpuLoad);
   let s = p.strategy === 'spread' ? headroom : 1 - headroom;
   if (r.antiAffinity) s -= (n.groups?.[r.antiAffinity] ?? 0) * 10;
@@ -133,6 +154,7 @@ export function withVm(n: NodeState, vm: { vcpu: number; memMiB: number; antiAff
     ...n,
     vcpuAllocated: n.vcpuAllocated + sign * vm.vcpu,
     memAllocatedMiB: n.memAllocatedMiB + sign * vm.memMiB,
+    memUsedMiB: n.memUsedMiB === undefined ? undefined : n.memUsedMiB + sign * vm.memMiB,
     groups,
   };
 }

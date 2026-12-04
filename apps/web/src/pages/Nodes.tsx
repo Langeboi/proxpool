@@ -55,6 +55,9 @@ export function Nodes() {
   const [open, setOpen] = useState(false);
   const { toast, toastNode } = useToast();
   const oc = policy?.cpuOvercommit ?? 1;
+  const usage = policy?.capacityMode === 'usage';
+  const memCap = (n: any) => Math.round((Number(n.mem_total_mib) - (policy?.memReservedMiB ?? 0)) * (policy?.memOvercommit ?? 1));
+  const ratio = (a: number, b: number) => `${b ? (a / b).toFixed(1) : '0'}×`;
   const state = (n: any) => (n.maintenance ? 'maintenance' : n.online ? 'online' : 'offline');
   return (
     <Page title="Nodes">
@@ -70,15 +73,26 @@ export function Nodes() {
         columns={[
           { key: 'name', label: 'Name', render: n => n.name, value: n => n.name },
           { key: 'state', label: 'Status', render: n => <Status state={state(n)} />, value: state },
-          { key: 'cluster', label: 'Cluster', render: n => n.cluster, value: n => n.cluster },
+          { key: 'cluster', label: 'Cluster', render: n => n.cluster, value: n => n.cluster, hidden: true },
           { key: 'ip', label: 'IP address', render: n => n.ip ?? '—', value: n => n.ip ?? '' },
           { key: 'vms', label: 'VMs', value: n => n.vm_count,
             render: n => <>{n.vm_count}{n.foreign_guests > 0 && <span className="muted" title="Guests that ProxMAXX did not create. They are never changed, but their running load counts as used capacity."> + {n.foreign_guests} unmanaged</span>}</> },
-          { key: 'cpu', label: 'vCPU committed', width: 200, value: n => n.vcpu_alloc / (n.cpu_threads * oc || 1),
-            render: n => <Meter used={n.vcpu_alloc} total={n.cpu_threads * oc} label={<><b>{n.vcpu_alloc}</b> <span className="muted">of {n.cpu_threads * oc} ({n.cpu_threads} threads)</span></>} /> },
-          { key: 'mem', label: 'RAM committed', width: 220, value: n => Number(n.mem_alloc_mib) / Number(n.mem_total_mib || 1),
-            render: n => <Meter used={Number(n.mem_alloc_mib)} total={Number(n.mem_total_mib)} label={<><b>{fmtMiB(n.mem_alloc_mib)}</b> <span className="muted">of {fmtMiB(n.mem_total_mib)}</span></>} /> },
-          { key: 'load', label: 'CPU load', render: n => `${Math.round(n.cpu_load * 100)}%`, value: n => n.cpu_load },
+          ...(usage ? [
+            { key: 'load', label: 'CPU load', width: 180, value: (n: any) => n.cpu_load,
+              render: (n: any) => <Meter used={n.cpu_load * 100} total={100} label={<><b>{Math.round(n.cpu_load * 100)}%</b> <span className="muted">of {n.cpu_threads} threads</span></>} /> },
+            { key: 'mem', label: 'RAM in use', width: 220, value: (n: any) => Number(n.mem_used_mib) / Number(n.mem_total_mib || 1),
+              render: (n: any) => <Meter used={Number(n.mem_used_mib)} total={Number(n.mem_total_mib)} label={<><b>{fmtMiB(n.mem_used_mib)}</b> <span className="muted">of {fmtMiB(n.mem_total_mib)}</span></>} /> },
+            { key: 'cpu', label: 'vCPU assigned', value: (n: any) => n.vcpu_alloc,
+              render: (n: any) => <span title="Configured vCPUs of all guests on the node. Overcommit is fine while they are idle.">{n.vcpu_alloc} <span className="muted">({ratio(n.vcpu_alloc, n.cpu_threads)} threads)</span></span> },
+            { key: 'memc', label: 'RAM assigned', value: (n: any) => Number(n.mem_alloc_mib),
+              render: (n: any) => <span title="Configured RAM of all guests on the node.">{fmtMiB(n.mem_alloc_mib)} <span className="muted">({ratio(Number(n.mem_alloc_mib), Number(n.mem_total_mib))} RAM)</span></span> },
+          ] : [
+            { key: 'cpu', label: 'vCPU committed', width: 200, value: (n: any) => n.vcpu_alloc / (n.cpu_threads * oc || 1),
+              render: (n: any) => <Meter used={n.vcpu_alloc} total={n.cpu_threads * oc} label={<><b>{n.vcpu_alloc}</b> <span className="muted">of {n.cpu_threads * oc} ({n.cpu_threads} threads × {oc})</span></>} /> },
+            { key: 'mem', label: 'RAM committed', width: 220, value: (n: any) => Number(n.mem_alloc_mib) / Number(n.mem_total_mib || 1),
+              render: (n: any) => <Meter used={Number(n.mem_alloc_mib)} total={memCap(n)} label={<><b>{fmtMiB(n.mem_alloc_mib)}</b> <span className="muted">of {fmtMiB(memCap(n))}</span></>} /> },
+            { key: 'load', label: 'CPU load', render: (n: any) => `${Math.round(n.cpu_load * 100)}%`, value: (n: any) => n.cpu_load },
+          ]),
           { key: 'seen', label: 'Last seen', render: n => <span className="muted">{ago(n.last_seen_at)}</span>, hidden: true },
         ]}
         actions={[

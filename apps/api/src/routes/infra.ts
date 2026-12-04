@@ -72,11 +72,12 @@ export async function infraRoutes(app: FastifyInstance) {
   app.get('/policy', async () => loadPolicy());
   app.put('/policy', async req => {
     const b = z.object({
-      strategy: z.enum(['spread', 'pack']), cpuOvercommit: z.number().min(1).max(16), memOvercommit: z.number().min(1).max(2),
+      strategy: z.enum(['spread', 'pack']), cpuOvercommit: z.number().min(1).max(32), memOvercommit: z.number().min(1).max(4),
+      capacityMode: z.enum(['committed', 'usage']), maxCpuLoad: z.number().min(0.3).max(1),
       memReservedMiB: z.number().int().min(0), rebalanceMode: z.enum(['off', 'approve', 'auto']), rebalanceMemPct: z.number().min(0.5).max(1),
     }).parse(req.body);
-    await query(`UPDATE placement_policy SET strategy=$1, cpu_overcommit=$2, mem_overcommit=$3, mem_reserved_mib=$4, rebalance_mode=$5, rebalance_mem_pct=$6 WHERE id = 1`,
-      [b.strategy, b.cpuOvercommit, b.memOvercommit, b.memReservedMiB, b.rebalanceMode, b.rebalanceMemPct]);
+    await query(`UPDATE placement_policy SET strategy=$1, cpu_overcommit=$2, mem_overcommit=$3, mem_reserved_mib=$4, rebalance_mode=$5, rebalance_mem_pct=$6, capacity_mode=$7, max_cpu_load=$8 WHERE id = 1`,
+      [b.strategy, b.cpuOvercommit, b.memOvercommit, b.memReservedMiB, b.rebalanceMode, b.rebalanceMemPct, b.capacityMode, b.maxCpuLoad]);
     return loadPolicy();
   });
 
@@ -100,6 +101,55 @@ export async function infraRoutes(app: FastifyInstance) {
     const pve = await clientFor(s.cluster_id);
     const upid = await pve.post(`/nodes/${s.nodes[0]}/storage/${s.name}/download-url`, { url: b.url, filename: b.filename, content: 'iso' });
     return { task: upid };
+  });
+
+  /**
+   * Everything a new guest can start from, in one list: VM templates (cloned, cloud-init),
+   * ISO files (installed by hand) and container templates (LXC).
+   */
+  app.get('/images', async () => {
+    const out: any[] = [];
+    const { rows: clusters } = await query('SELECT id FROM clusters');
+    for (const c of clusters) {
+      const pve = await clientFor(c.id);
+      for (const v of await pve.resources('vm').catch(() => [])) {
+        if (v.template && v.type === 'qemu') out.push({ id: `${c.id}:tpl:${v.vmid}`, clusterId: c.id, type: 'template', guest: 'qemu', name: v.name ?? `template-${v.vmid}`, node: v.node, vmid: v.vmid, size: v.maxdisk });
+      }
+    }
+    const { rows } = await query(`SELECT cluster_id, name, nodes, shared, content FROM storages WHERE ('iso' = ANY(content) OR 'vztmpl' = ANY(content)) AND array_length(nodes, 1) > 0`);
+    const seen = new Set<string>();
+    for (const s of rows) {
+      const pve = await clientFor(s.cluster_id);
+      for (const content of ['iso', 'vztmpl'].filter(x => s.content.includes(x))) {
+        const list = await pve.get<any[]>(`/nodes/${s.nodes[0]}/storage/${s.name}/content`, { content }).catch(() => []);
+        for (const i of list) {
+          const id = `${s.cluster_id}:${i.volid}`;
+          if (seen.has(id)) continue;
+          seen.add(id);
+          out.push({ id, clusterId: s.cluster_id, type: content === 'iso' ? 'iso' : 'container', guest: content === 'iso' ? 'qemu' : 'lxc',
+            name: String(i.volid).split('/').pop(), volid: i.volid, storage: s.name, nodes: s.nodes, size: i.size });
+        }
+      }
+    }
+    return out;
+  });
+
+  /** Container templates Proxmox offers for download (the same list as "Templates" in the Proxmox UI). */
+  app.get('/images/catalog', async () => {
+    const { rows: [n] } = await query(`SELECT cluster_id, name FROM nodes WHERE online ORDER BY name LIMIT 1`);
+    if (!n) return [];
+    const pve = await clientFor(n.cluster_id);
+    const list = await pve.get<any[]>(`/nodes/${n.name}/aplinfo`).catch(() => []);
+    return list.filter(a => a.type === 'lxc').map(a => ({ template: a.template, os: a.os, section: a.section, description: a.headline ?? a.description, version: a.version }));
+  });
+
+  /** Downloads a container template from the Proxmox catalog onto a storage. */
+  app.post('/images/catalog', async req => {
+    const b = z.object({ storageId: z.string().uuid(), template: z.string().min(1) }).parse(req.body);
+    const { rows: [s] } = await query('SELECT * FROM storages WHERE id = $1', [b.storageId]);
+    if (!s) throw Object.assign(new Error('storage not found'), { statusCode: 404 });
+    const pve = await clientFor(s.cluster_id);
+    return { task: await pve.post(`/nodes/${s.nodes[0]}/aplinfo`, { storage: s.name, template: b.template }) };
   });
 
   /** VM templates (for cloud-init images) across clusters. */

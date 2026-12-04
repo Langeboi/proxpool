@@ -50,7 +50,7 @@ app.get('/healthz', async () => ({ ok: true }));
 // In the Docker image the API also serves the built web UI (WEB_DIR), with SPA fallback.
 const webDir = process.env.WEB_DIR && path.resolve(process.env.WEB_DIR);
 if (webDir && existsSync(path.join(webDir, 'index.html'))) {
-  await app.register(fastifyStatic, { root: webDir, wildcard: false });
+  await app.register(fastifyStatic, { root: webDir });
   app.setNotFoundHandler((req, reply) => {
     if (req.method !== 'GET' || req.url.startsWith('/api')) return reply.code(404).send({ error: 'not found' });
     return reply.sendFile('index.html');

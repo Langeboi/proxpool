@@ -16,9 +16,12 @@ export function useApi<T>(path: string | null, pollMs?: number) {
   }, [path]);
   useEffect(() => {
     load();
-    if (!pollMs) return;
-    const t = setInterval(load, pollMs);
-    return () => clearInterval(t);
-  }, [load, pollMs]);
+    // Refresh when something of the same kind changed anywhere in the app.
+    const root = (p: string) => p.split(/[/?]/)[1];
+    const onChange = (e: Event) => { if (path && root((e as CustomEvent).detail) === root(path)) load(); };
+    window.addEventListener('pp:changed', onChange);
+    const t = pollMs ? setInterval(load, pollMs) : undefined;
+    return () => { window.removeEventListener('pp:changed', onChange); if (t) clearInterval(t); };
+  }, [load, pollMs, path]);
   return { data, error, reload: load };
 }

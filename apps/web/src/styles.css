@@ -261,3 +261,13 @@ input[type=radio] { width: 18px; height: 18px; accent-color: var(--ink); margin:
 
 .login { min-height: 100vh; display: grid; place-items: center; background: var(--bg); }
 .login-card { width: 420px; background: #fff; border: 1px solid var(--line-strong); border-radius: 4px; padding: 36px; display: flex; flex-direction: column; gap: 18px; }
+
+/* Advanced blocks inside pickers */
+.adv-block .adv { margin: 18px 0 10px; }
+.adv-body { padding: 0 0 6px; gap: 18px; }
+.disk-row { border-bottom: 1px solid var(--line); }
+.disk-row:last-child { border-bottom: 0; }
+.disk-row .panel-row { border-bottom: 0; }
+.disk-adv { padding: 4px 30px 22px; background: #fafbfc; border-top: 1px dashed var(--line); }
+button.ghost.on { background: var(--side); }
+.row4 { display: grid; grid-template-columns: repeat(4, 1fr); gap: 18px; }

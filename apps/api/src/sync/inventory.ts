@@ -60,7 +60,7 @@ export async function syncCluster(clusterId: string) {
   }
 
   // VM placement and power state for VMs we manage.
-  for (const v of vms.filter((v: any) => v.type === 'qemu')) {
+  for (const v of vms.filter((v: any) => v.type === 'qemu' || v.type === 'lxc')) {
     await query(
       `UPDATE vms SET node_id = (SELECT id FROM nodes WHERE cluster_id = $1 AND name = $2),
          state = CASE WHEN state IN ('pending','provisioning','migrating','deleted') THEN state
